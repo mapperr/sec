@@ -149,8 +149,13 @@ fn clipboard(data: &[u8]) -> Result<()> {
     if (wayland || c::var("DISPLAY").is_none())
         && let Ok(program) = which::which("wl-copy")
     {
-        let sensitive = c::capture(Command::new(&program).arg("--help"), None, c::CONFIG, 5)
-            .is_ok_and(|result| String::from_utf8_lossy(&result.out).contains("--sensitive"));
+        let sensitive = c::capture(
+            Command::new(&program).arg("--help"),
+            None,
+            c::CONFIG,
+            Some(5),
+        )
+        .is_ok_and(|result| String::from_utf8_lossy(&result.out).contains("--sensitive"));
         if mode.is_none()
             && sensitive
             && let Ok(timeout) = which::which("timeout")
@@ -573,7 +578,8 @@ fn fzf_menu(prefix: &str) -> Result<()> {
         ));
     }
     let entries = store::list(&store::selected()?, prefix)?;
-    let result = c::capture(&mut command, Some(fzf_input(&entries)), c::CONFIG, 3600)?;
+    // Let fzf exit normally so it can restore the terminal modes.
+    let result = c::capture(&mut command, Some(fzf_input(&entries)), c::CONFIG, None)?;
     if result.status.success() {
         io::stdout().write_all(&result.out)?;
     } else if !matches!(result.status.code(), Some(1 | 130)) {
@@ -620,7 +626,7 @@ fn fzf_menu(prefix: &str) -> Result<()> {
             ]),
             Some(fzf_input(&entries)),
             c::CONFIG,
-            3600,
+            None,
         )?;
         if !result.status.success() {
             if matches!(result.status.code(), Some(1 | 130)) {

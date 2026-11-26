@@ -126,7 +126,7 @@ impl<'a> Git<'a> {
     }
 
     pub fn optional(&self, args: &[&str]) -> Result<Option<Vec<u8>>> {
-        let result = c::capture(&mut self.command(args), None, c::CIPHER, 60)?;
+        let result = c::capture(&mut self.command(args), None, c::CIPHER, Some(60))?;
         Ok(result.status.success().then_some(result.out))
     }
 

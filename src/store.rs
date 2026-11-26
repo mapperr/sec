@@ -452,7 +452,7 @@ fn search(pattern: &str, entries: Vec<String>) -> Result<i32> {
         std::process::Command::new("grep").args(["-e", pattern]),
         Some(input),
         c::SECRET,
-        30,
+        Some(30),
     )?;
     match result.status.code() {
         Some(0) => {

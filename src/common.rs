@@ -295,11 +295,20 @@ pub struct Captured {
     pub out: Vec<u8>,
 }
 
+fn receive<T>(channel: mpsc::Receiver<T>, deadline: Option<Instant>) -> Result<T> {
+    match deadline {
+        Some(deadline) => {
+            Ok(channel.recv_timeout(deadline.saturating_duration_since(Instant::now()))?)
+        }
+        None => Ok(channel.recv()?),
+    }
+}
+
 pub fn capture(
     command: &mut Command,
     data: Option<Vec<u8>>,
     maximum: usize,
-    timeout: u64,
+    timeout: Option<u64>,
 ) -> Result<Captured> {
     let description = format!("{:?}", command.get_program());
     let mut process = command
@@ -311,7 +320,7 @@ pub fn capture(
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("start {description}"))?;
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let deadline = timeout.map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let stdout = process.stdout.take().unwrap();
     let (send_output, output) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -331,27 +340,28 @@ pub fn capture(
         // Commands such as an isolated Git fetch can have their own process group.
         unsafe { libc::getpgid(pid) == pid }.then_some(pid)
     };
-    let status = process.wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
-    if status.is_none() {
+    let status = match deadline {
+        Some(deadline) => {
+            process.wait_timeout(deadline.saturating_duration_since(Instant::now()))?
+        }
+        None => Some(process.wait()?),
+    };
+    let Some(status) = status else {
         #[cfg(unix)]
         if let Some(group) = group {
             unsafe { libc::kill(-group, libc::SIGKILL) };
         }
         let _ = process.kill();
         let _ = process.wait();
-    }
-    let Some(status) = status else {
         bail!("{description} timed out");
     };
     if let Some(writer) = writer {
-        let written = writer
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("helper input did not close")?;
+        let written = receive(writer, deadline).context("helper input did not close")?;
         if status.success() {
             written?;
         }
     }
-    let out = match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let out = match receive(output, deadline) {
         Ok(data) => data?,
         Err(error) => {
             #[cfg(unix)]
@@ -365,7 +375,7 @@ pub fn capture(
 }
 
 pub fn run(command: &mut Command, input: Option<Vec<u8>>, limit: usize) -> Result<Vec<u8>> {
-    let result = capture(command, input, limit, 60)?;
+    let result = capture(command, input, limit, Some(60))?;
     ensure!(
         result.status.success(),
         "{:?} exited with {}",
