@@ -1,14 +1,15 @@
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 
 use age::{
-    Decryptor, Encryptor, Identity, Recipient,
+    DecryptError, Decryptor, Encryptor, Identity, Recipient,
     armor::{ArmoredReader, ArmoredWriter, Format},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use zeroize::Zeroizing;
 
 const ARMOR: &[u8] = b"-----BEGIN AGE ENCRYPTED FILE-----\n";
 const BINARY: &[u8] = b"age-encryption.org/v1\n";
+const ALREADY_ENCRYPTED: &str = "input is already age-encrypted. Provide the original plaintext to encrypt, or use `sec d` to decrypt";
 
 fn starts_encrypted(prefix: &[u8]) -> bool {
     prefix.starts_with(ARMOR)
@@ -26,9 +27,10 @@ pub fn encrypt(
     input
         .by_ref()
         .take((ARMOR.len() + 1) as u64)
-        .read_to_end(&mut prefix)?;
+        .read_to_end(&mut prefix)
+        .context("read the start of the plaintext input")?;
     if starts_encrypted(&prefix) {
-        bail!("input is already age-encrypted");
+        bail!("{ALREADY_ENCRYPTED}");
     }
     let format = if armor {
         Format::AsciiArmor
@@ -39,15 +41,50 @@ pub fn encrypt(
         recipients
             .iter()
             .map(|recipient| recipient.as_ref() as &dyn Recipient),
-    )?;
-    let output = ArmoredWriter::wrap_output(output, format)?;
-    let mut encrypted = encryptor.wrap_output(output)?;
+    )
+    .context("prepare age encryption for the configured recipients")?;
+    let output = ArmoredWriter::wrap_output(output, format).context("start writing age output")?;
+    let mut encrypted = encryptor
+        .wrap_output(output)
+        .context("write the age header")?;
     io::copy(
         &mut Cursor::new(prefix.as_slice()).chain(input),
         &mut encrypted,
-    )?;
-    encrypted.finish()?.finish()?.flush()?;
+    )
+    .context("read plaintext and write encrypted output")?;
+    encrypted
+        .finish()
+        .context("finish encrypting the age payload")?
+        .finish()
+        .context("finish writing age output")?
+        .flush()
+        .context("flush encrypted output")?;
     Ok(())
+}
+
+fn decrypt_payload(
+    input: impl BufRead,
+    identities: &[Box<dyn Identity + Send + Sync>],
+) -> Result<impl Read> {
+    let decryptor = Decryptor::new_buffered(ArmoredReader::new(input)).map_err(|error| {
+        let message = match &error {
+            DecryptError::InvalidHeader | DecryptError::UnknownFormat =>
+                "read age header. Check that the input is an intact binary or ASCII-armored age file",
+            DecryptError::Io(cause) if matches!(cause.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
+                "read age header. Check for damaged armor, a truncated file, or plaintext input",
+            _ => "read age header",
+        };
+        anyhow::Error::new(error).context(message)
+    })?;
+    decryptor.decrypt(identities.iter().map(|identity| identity.as_ref() as &dyn Identity))
+        .map_err(|error| {
+            let message = match error {
+                DecryptError::NoMatchingKeys => "no configured identity matches the ciphertext. Run `sec identity --all` and set SEC_IDENTITY to the matching private key file",
+                DecryptError::InvalidMac => "verify age header integrity. Restore a verified copy of the ciphertext",
+                _ => "unlock the age payload with the configured identities",
+            };
+            anyhow::Error::new(error).context(message)
+        })
 }
 
 pub fn decrypt(
@@ -55,14 +92,9 @@ pub fn decrypt(
     mut output: impl Write,
     identities: &[Box<dyn Identity + Send + Sync>],
 ) -> Result<()> {
-    let decryptor = Decryptor::new_buffered(ArmoredReader::new(BufReader::new(input)))?;
-    let mut plaintext = decryptor.decrypt(
-        identities
-            .iter()
-            .map(|identity| identity.as_ref() as &dyn Identity),
-    )?;
-    io::copy(&mut plaintext, &mut output)?;
-    output.flush()?;
+    let mut plaintext = decrypt_payload(BufReader::new(input), identities)?;
+    io::copy(&mut plaintext, &mut output).context("decrypt age payload and write plaintext")?;
+    output.flush().context("flush decrypted output")?;
     Ok(())
 }
 
@@ -75,63 +107,65 @@ pub fn decrypt_data(cipher: &[u8], maximum: usize) -> Result<Zeroizing<Vec<u8>>>
             maximum,
         )?));
     }
-    let identities = decryption.identities;
-    let decryptor = Decryptor::new_buffered(ArmoredReader::new(cipher))?;
-    let plaintext = decryptor.decrypt(
-        identities
-            .iter()
-            .map(|identity| identity.as_ref() as &dyn Identity),
-    )?;
+    let plaintext = decrypt_payload(cipher, &decryption.identities)?;
     let mut result = Zeroizing::new(Vec::new());
     plaintext
         .take(maximum as u64 + 1)
-        .read_to_end(&mut result)?;
-    anyhow::ensure!(result.len() <= maximum, "secret exceeds the size limit");
+        .read_to_end(&mut result)
+        .context("read decrypted age payload. If integrity verification failed, restore a verified copy of the ciphertext")?;
+    anyhow::ensure!(
+        result.len() <= maximum,
+        "decrypted secret exceeds the limit of {maximum} bytes for this operation"
+    );
     Ok(result)
 }
 
 pub fn validate_cipher(bytes: &[u8]) -> Result<()> {
-    let decoded = crate::common::bounded(ArmoredReader::new(bytes), crate::common::CIPHER)?;
-    anyhow::ensure!(decoded.starts_with(BINARY), "not an age ciphertext");
+    let decoded = crate::common::bounded(ArmoredReader::new(bytes), crate::common::CIPHER)
+        .context("read age ciphertext or ASCII armor")?;
+    anyhow::ensure!(
+        decoded.starts_with(BINARY),
+        "expected binary or ASCII-armored age ciphertext. Check the file format and source"
+    );
     let header = &decoded[..decoded.len().min(2 * 1024 * 1024)];
-    let end = header
-        .windows(5)
-        .position(|seq| seq == b"\n--- ")
-        .ok_or_else(|| anyhow::anyhow!("invalid age header"))?;
+    let end = header.windows(5).position(|seq| seq == b"\n--- ").context(
+        "age header is missing its footer. Check whether the file was truncated or damaged",
+    )?;
     let footer = header[end + 5..]
         .iter()
         .position(|&byte| byte == b'\n')
-        .ok_or_else(|| anyhow::anyhow!("incomplete age header"))?;
+        .context("incomplete age header footer. Check whether the file was truncated or damaged")?;
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     anyhow::ensure!(
         header[BINARY.len()..].starts_with(b"-> ")
             && STANDARD_NO_PAD
-                .decode(&header[end + 5..end + 5 + footer])?
+                .decode(&header[end + 5..end + 5 + footer])
+                .map_err(|_| anyhow::anyhow!("age header footer contains invalid Base64"))?
                 .len()
                 == 32
             && decoded.len() - (end + 6 + footer) >= 32,
-        "invalid or incomplete age ciphertext"
+        "invalid or incomplete age ciphertext. Restore a verified copy of the encrypted file"
     );
-    Decryptor::new_buffered(decoded.as_slice())?;
+    Decryptor::new_buffered(decoded.as_slice()).context("validate age header")?;
     Ok(())
 }
 
 fn external() -> Result<(std::process::Command, tempfile::TempDir)> {
     use crate::common as c;
     use std::{env, process::Command};
-    let program = which::which("age").map_err(|_| {
-        anyhow::anyhow!("SSH and passphrase-encrypted identity files require the Go age executable")
-    })?;
-    let version = c::run(Command::new(&program).arg("--version"), None, 256)?;
+    let program = which::which("age").context("SSH keys and passphrase-encrypted identity files require Go age 1.2.1 or newer. Install it and make `age` available on PATH")?;
+    let version = c::run(Command::new(&program).arg("--version"), None, 256)
+        .context("check the Go age version with `age --version`")?;
     let digits = c::utf8(&version)?
         .trim()
         .trim_start_matches('v')
         .split('.')
         .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("could not read the version from `age --version`. Check that PATH selects the Go age executable")?;
     anyhow::ensure!(
         matches!(digits.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (1,2,1)),
-        "the SSH compatibility backend requires age 1.2.1 or newer"
+        "the selected age executable {program:?} must report Go age 1.2.1 or newer. Check `age --version` and PATH"
     );
     let directory = c::workspace(None)?;
     let mut helpers = vec!["pinentry".to_owned()];
@@ -144,7 +178,7 @@ fn external() -> Result<(std::process::Command, tempfile::TempDir)> {
             name.bytes().all(|byte| byte.is_ascii_lowercase()
                 || byte.is_ascii_digit()
                 || b"+._-".contains(&byte)),
-            "invalid age plugin name"
+            "invalid plugin name in SEC_AGE_PLUGINS. Use comma-separated plugin names without the age-plugin- prefix"
         );
         helpers.push(format!("age-plugin-{name}"));
     }
@@ -158,9 +192,11 @@ fn external() -> Result<(std::process::Command, tempfile::TempDir)> {
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("invalid helper executable"))?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&path, directory.path().join(name))?;
+        std::os::unix::fs::symlink(&path, directory.path().join(name))
+            .with_context(|| format!("prepare age helper {helper:?} in the private workspace"))?;
         #[cfg(windows)]
-        std::fs::copy(&path, directory.path().join(name))?;
+        std::fs::copy(&path, directory.path().join(name))
+            .with_context(|| format!("prepare age helper {helper:?} in the private workspace"))?;
     }
     let mut command = Command::new(program);
     command.env("PATH", directory.path());
@@ -178,6 +214,7 @@ fn external_decrypt(
         command.arg("-i").arg(path);
     }
     crate::common::run(&mut command, Some(input), maximum)
+        .context("decrypt with Go age. Check the helper's diagnostics and the identities listed by `sec identity --all`")
 }
 
 pub fn encrypt_to(
@@ -205,13 +242,14 @@ pub fn encrypt_to(
         crate::common::write_new(&file, (keys.join("\n") + "\n").as_bytes())?;
         command.arg("-R").arg(file);
     }
-    let plaintext = crate::common::bounded(&mut input, crate::common::SECRET)?;
-    anyhow::ensure!(
-        !starts_encrypted(&plaintext),
-        "input is already age-encrypted"
-    );
-    let encrypted = crate::common::run(&mut command, Some(plaintext), crate::common::CIPHER)?;
-    output.write_all(&encrypted)?;
+    let plaintext = crate::common::bounded(&mut input, crate::common::SECRET)
+        .context("read plaintext for Go age")?;
+    anyhow::ensure!(!starts_encrypted(&plaintext), "{ALREADY_ENCRYPTED}");
+    let encrypted = crate::common::run(&mut command, Some(plaintext), crate::common::CIPHER)
+        .context("encrypt with Go age. Check the helper's diagnostics and the configured recipients or identity")?;
+    output
+        .write_all(&encrypted)
+        .context("write encrypted output")?;
     Ok(())
 }
 
@@ -232,13 +270,16 @@ pub fn decrypt_from(
     selection: &crate::config::Decryption,
 ) -> Result<()> {
     if selection.external {
-        let input = crate::common::bounded(input, crate::common::CIPHER)?;
+        let input = crate::common::bounded(input, crate::common::CIPHER)
+            .context("read ciphertext for Go age")?;
         let plaintext = Zeroizing::new(external_decrypt(
             input,
             &selection.paths,
             crate::common::SECRET,
         )?);
-        output.write_all(&plaintext)?;
+        output
+            .write_all(&plaintext)
+            .context("write decrypted output")?;
         return Ok(());
     }
     decrypt(input, output, &selection.identities)

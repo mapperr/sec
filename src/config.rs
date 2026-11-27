@@ -49,24 +49,33 @@ fn bounded(mut reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
     Ok(data)
 }
 
-fn configured_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+fn configured_file(
+    path: &Path,
+    source: impl std::fmt::Display,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     match platform::open_read(path) {
         Ok(file) => Ok(Some(
-            bounded(file).with_context(|| format!("read {}", path.display()))?,
+            bounded(file).with_context(|| format!("read {source}"))?,
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("open {}", path.display())),
+        Err(error) => Err(error).with_context(|| format!("open {source}")),
     }
 }
 
 fn add_identity(result: &mut Vec<PathBuf>, path: PathBuf, required: bool) -> Result<()> {
-    let path = std::path::absolute(path)?;
+    let looks_like_key = path.to_str().is_some_and(|value| {
+        value.starts_with("AGE-SECRET-KEY-") || value.starts_with("AGE-PLUGIN-")
+    });
+    let path = std::path::absolute(path).context("resolve the configured private identity path")?;
     match platform::open_identity(&path) {
         Ok(_) if !result.contains(&path) => result.push(path),
         Ok(_) => {}
         Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if looks_like_key => {
+            return Err(error).context("the configured identity looks like an inline key. Supply the path to a file containing the private identity");
+        }
         Err(error) => {
-            return Err(error).with_context(|| format!("open identity {}", path.display()));
+            return Err(error).with_context(|| format!("open private identity file {path:?}"));
         }
     }
     Ok(())
@@ -75,7 +84,8 @@ fn add_identity(result: &mut Vec<PathBuf>, path: PathBuf, required: bool) -> Res
 pub fn identity_paths() -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     if let Some(identity) = setting("SEC_IDENTITY") {
-        add_identity(&mut result, identity, true)?;
+        add_identity(&mut result, identity, true)
+            .context("use the identity selected by SEC_IDENTITY. Check that it points to a readable private key file")?;
     }
     let config = config_dir();
     if let Some(config) = &config {
@@ -88,35 +98,49 @@ pub fn identity_paths() -> Result<Vec<PathBuf>> {
             add_identity(&mut result, home.join(".ssh").join(name), false)?;
         }
     }
-    if let Some(config) = config
-        && let Some(list) = configured_file(&config.join("identities"))?
-    {
-        for line in std::str::from_utf8(&list)?.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    if let Some(config) = config {
+        let file = config.join("identities");
+        if let Some(list) = configured_file(&file, format_args!("identity list {file:?}"))? {
+            let list = crate::common::utf8(&list)
+                .with_context(|| format!("parse identity list {file:?}"))?;
+            for (number, line) in list.lines().map(str::trim).enumerate() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let location = || format!("identity list {file:?}, line {}", number + 1);
+                let path = if let Some(rest) = line.strip_prefix("~/") {
+                    home()
+                        .with_context(|| {
+                            format!(
+                                "{} uses ~/ but the home directory is unavailable",
+                                location()
+                            )
+                        })?
+                        .join(rest)
+                } else {
+                    PathBuf::from(line)
+                };
+                add_identity(&mut result, path, true).with_context(location)?;
             }
-            let path = if let Some(rest) = line.strip_prefix("~/") {
-                home()
-                    .ok_or_else(|| {
-                        anyhow!("cannot expand an identity path without a home directory")
-                    })?
-                    .join(rest)
-            } else {
-                PathBuf::from(line)
-            };
-            add_identity(&mut result, path, true)?;
         }
     }
     if result.is_empty() {
-        bail!("no private identity found");
+        if let Some(dir) = config_dir() {
+            bail!(
+                "no private identity found. Set SEC_IDENTITY to your private key file or configure `identity` or `identities` in {dir:?}. See `sec identity --help`"
+            );
+        }
+        bail!(
+            "no private identity found. Set SEC_IDENTITY to your private key file or set SEC_CONFIG_DIR to the directory containing your identity configuration. See `sec identity --help`"
+        );
     }
     Ok(result)
 }
 
 fn identity_data(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let source = platform::open_identity(path)
-        .with_context(|| format!("open identity {}", path.display()))?;
-    bounded(source)
+        .with_context(|| format!("open private identity file {path:?}"))?;
+    bounded(source).with_context(|| format!("read private identity file {path:?}"))
 }
 
 pub struct Decryption {
@@ -140,21 +164,28 @@ fn allowed_plugin(plugin: &str) -> Result<()> {
             .unwrap_or_default()
             .split(',')
             .any(|name| name == plugin),
-        "age plugin {plugin:?} is not allowlisted in SEC_AGE_PLUGINS"
+        "age plugin {plugin:?} requires approval in SEC_AGE_PLUGINS. Verify the plugin, then add its name to the comma-separated allowlist if you trust it"
     );
     Ok(())
 }
 
 fn check_identity_plugins(data: &[u8]) -> Result<()> {
-    for line in crate::common::utf8(data)?.lines() {
+    for (number, line) in crate::common::utf8(data)?.lines().enumerate() {
         if line.starts_with("AGE-PLUGIN-") {
             let plugin: age::plugin::Identity = line
                 .parse()
-                .map_err(|_| anyhow!("invalid age plugin identity"))?;
+                .map_err(|_| anyhow!("invalid age plugin identity on line {}. Check the key file exported by the plugin", number + 1))?;
             allowed_plugin(plugin.plugin())?;
         }
     }
     Ok(())
+}
+
+fn parse_identity(path: &Path, data: &[u8]) -> Result<IdentityFile<TerminalCallbacks>> {
+    check_identity_plugins(data).with_context(|| format!("check age identity file {path:?}"))?;
+    IdentityFile::from_buffer(BufReader::new(data))
+        .map(|file| file.with_callbacks(TerminalCallbacks))
+        .with_context(|| format!("parse age identity file {path:?}. Check that it contains private age identities and that SEC_IDENTITY points to the correct file"))
 }
 
 #[derive(Clone)]
@@ -209,18 +240,14 @@ pub fn decryption() -> Result<Decryption> {
             external = true;
             continue;
         }
-        check_identity_plugins(&data)?;
-        let list = IdentityFile::from_buffer(BufReader::new(data.as_slice()))
-            .map_err(|_| anyhow!("unsupported identity file {}", path.display()))?;
         identities.extend(
-            list.with_callbacks(TerminalCallbacks)
-                .into_identities()
-                .map_err(|_| anyhow!("unsupported age identity in {}", path.display()))?,
+            parse_identity(path, &data)?.into_identities()
+                .map_err(|_| anyhow!("cannot load age identities from {path:?}. Check any required age plugin is installed and available on PATH"))?,
         );
     }
     anyhow::ensure!(
         external || !identities.is_empty(),
-        "no identities in configured identity files"
+        "configured identity files contain no private identities. Run `sec identity --all` to find the files and check their contents locally"
     );
     Ok(Decryption {
         paths,
@@ -229,28 +256,32 @@ pub fn decryption() -> Result<Decryption> {
     })
 }
 
-fn read_recipients(data: &str, values: &mut Vec<String>) {
-    values.extend(
-        data.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_owned),
-    );
+pub fn read_recipients(data: &str, values: &mut Vec<String>) -> Result<()> {
+    for (number, line) in data.lines().map(str::trim).enumerate() {
+        if !line.is_empty() && !line.starts_with('#') {
+            validate_recipient(line)
+                .with_context(|| format!("invalid recipient on line {}", number + 1))?;
+            values.push(line.to_owned());
+        }
+    }
+    Ok(())
 }
 
-pub fn self_recipients() -> Result<Vec<String>> {
+pub fn public_recipients() -> Result<Vec<String>> {
     let mut values = Vec::new();
     if let Ok(value) = env::var("SEC_RECIPIENT")
         && !value.is_empty()
     {
-        read_recipients(&value, &mut values);
-        return nonempty(values);
+        read_recipients(&value, &mut values).context("parse SEC_RECIPIENT")?;
+        return nonempty(values).context("check SEC_RECIPIENT");
     }
-    if let Some(config) = config_dir()
-        && let Some(value) = configured_file(&config.join("recipient"))?
-    {
-        read_recipients(std::str::from_utf8(&value)?, &mut values);
-        return nonempty(values);
+    if let Some(config) = config_dir() {
+        let path = config.join("recipient");
+        if let Some(value) = configured_file(&path, format_args!("recipient file {path:?}"))? {
+            read_recipient_data(&value, &mut values)
+                .with_context(|| format!("parse recipient file {path:?}"))?;
+            return nonempty(values).with_context(|| format!("check recipient file {path:?}"));
+        }
     }
     let paths = identity_paths()?;
     let path = &paths[0];
@@ -261,38 +292,35 @@ pub fn self_recipients() -> Result<Vec<String>> {
         || data.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
     {
         let binary =
-            which::which("ssh-keygen").context("SSH recipient derivation needs ssh-keygen")?;
+            which::which("ssh-keygen").context("deriving a recipient from an SSH key requires ssh-keygen. Install OpenSSH and make ssh-keygen available on PATH")?;
         let public = crate::common::run(
             Command::new(binary).args(["-y", "-f"]).arg(path),
             None,
             crate::common::CONFIG,
-        )?;
-        read_recipients(crate::common::utf8(&public)?, &mut values);
-        return nonempty(values);
+        )
+        .with_context(|| format!("derive a public SSH recipient from identity {path:?}"))?;
+        read_recipient_data(&public, &mut values)
+            .context("parse the public recipient returned by ssh-keygen")?;
+        return nonempty(values).context("check the public recipient returned by ssh-keygen");
     }
-    check_identity_plugins(&data)?;
-    let identity = IdentityFile::from_buffer(BufReader::new(data.as_slice()))
-        .map_err(|_| anyhow!("unsupported identity file {}", path.display()))?;
     let mut output = Vec::new();
-    identity
-        .with_callbacks(TerminalCallbacks)
+    parse_identity(path, &data)?
         .write_recipients_file(&mut output)
-        .map_err(|_| anyhow!("cannot derive public recipients"))?;
-    read_recipients(std::str::from_utf8(&output)?, &mut values);
-    nonempty(values)
+        .map_err(|_| anyhow!("cannot derive public recipients from identity {path:?}. Set SEC_RECIPIENT to the corresponding public recipient if you already have it"))?;
+    read_recipient_data(&output, &mut values)
+        .with_context(|| format!("parse public recipients derived from {path:?}"))?;
+    nonempty(values).with_context(|| format!("check public recipients derived from {path:?}"))
 }
 
-pub fn public_recipients() -> Result<Vec<String>> {
-    let values = self_recipients()?;
-    for value in &values {
-        validate_recipient(value)?;
-    }
-    Ok(values)
+fn read_recipient_data(data: &[u8], values: &mut Vec<String>) -> Result<()> {
+    read_recipients(crate::common::utf8(data)?, values)
 }
 
 fn nonempty(values: Vec<String>) -> Result<Vec<String>> {
     if values.is_empty() {
-        bail!("recipient configuration has no recipients");
+        bail!(
+            "recipient configuration is empty. Supply at least one public age recipient or supported SSH public key"
+        );
     }
     Ok(values)
 }
@@ -316,7 +344,9 @@ pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
             TerminalCallbacks,
         )?));
     }
-    bail!("invalid or unsupported public recipient")
+    bail!(
+        "invalid or unsupported public recipient. Check that you supplied a public age recipient or a supported ssh-ed25519 or ssh-rsa public key"
+    )
 }
 
 pub fn ssh_recipient(value: &str) -> bool {
@@ -331,13 +361,18 @@ pub fn validate_recipient(value: &str) -> Result<()> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let mut fields = value.split_ascii_whitespace();
         let format = fields.next().unwrap();
-        let contents = STANDARD.decode(fields.next().context("missing SSH public key bytes")?)?;
+        let encoded = fields
+            .next()
+            .context("missing SSH public key data. Use the complete public key line")?;
+        let contents = STANDARD.decode(encoded).map_err(|_| {
+            anyhow!("SSH public key data is not valid Base64. Copy the complete public key line")
+        })?;
         let prefix = (format.len() as u32).to_be_bytes();
         anyhow::ensure!(
             contents.starts_with(&prefix)
                 && contents.get(4..4 + format.len()) == Some(format.as_bytes())
                 && contents.len() > 4 + format.len(),
-            "invalid SSH public key"
+            "SSH public key data does not match its key type. Copy the complete public key line"
         );
     } else if let Ok(plugin) = value.parse::<age::plugin::Recipient>() {
         let _ = plugin; // Parsing a policy never launches a plugin.
@@ -352,7 +387,10 @@ fn recipient_list_file(value: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if value.is_ascii() && value.len() > 255 && !value.contains(['/', '\\']) {
         return Ok(None);
     }
-    configured_file(Path::new(value))
+    configured_file(
+        Path::new(value),
+        "recipient file referenced by SEC_RECIPIENTS",
+    )
 }
 
 pub fn recipients() -> Result<Vec<String>> {
@@ -360,39 +398,44 @@ pub fn recipients() -> Result<Vec<String>> {
     let mut explicit = false;
     if let Some(path) = setting("SEC_RECIPIENTS_FILE") {
         explicit = true;
-        let entries = configured_file(&path)?
-            .ok_or_else(|| anyhow!("recipient file {} is missing", path.display()))?;
-        read_recipients(std::str::from_utf8(&entries)?, &mut values);
+        let entries = configured_file(&path, format_args!("SEC_RECIPIENTS_FILE at {path:?}"))?
+            .with_context(|| format!("SEC_RECIPIENTS_FILE points to missing file {path:?}. Set it to an existing public recipient list"))?;
+        read_recipient_data(&entries, &mut values)
+            .with_context(|| format!("parse SEC_RECIPIENTS_FILE at {path:?}"))?;
     }
     if let Ok(value) = env::var("SEC_RECIPIENTS")
         && !value.is_empty()
     {
         explicit = true;
         if let Some(entries) = recipient_list_file(&value)? {
-            read_recipients(std::str::from_utf8(&entries)?, &mut values);
+            read_recipient_data(&entries, &mut values)
+                .context("parse recipient file referenced by SEC_RECIPIENTS")?;
         } else {
-            for item in value
+            for (index, item) in value
                 .split(',')
                 .map(str::trim)
-                .filter(|item| !item.is_empty())
+                .enumerate()
+                .filter(|(_, item)| !item.is_empty())
             {
+                let source = || format!("SEC_RECIPIENTS item {}", index + 1);
                 if let Some(entries) = recipient_list_file(item)? {
-                    read_recipients(std::str::from_utf8(&entries)?, &mut values);
+                    read_recipient_data(&entries, &mut values).with_context(source)?;
                 } else {
-                    read_recipients(item, &mut values);
+                    read_recipients(item, &mut values).with_context(|| {
+                        format!(
+                            "{}. Use a public recipient or the path to an existing recipient list",
+                            source()
+                        )
+                    })?;
                 }
             }
         }
     }
-    let values = if explicit {
-        nonempty(values)?
+    if explicit {
+        nonempty(values).context("check SEC_RECIPIENTS and SEC_RECIPIENTS_FILE")
     } else {
-        self_recipients()?
-    };
-    for value in &values {
-        validate_recipient(value)?;
+        public_recipients().context("select a default encryption recipient. For explicit recipients, set SEC_RECIPIENTS_FILE or SEC_RECIPIENTS")
     }
-    Ok(values)
 }
 
 pub fn legacy_self() -> Result<Option<PathBuf>> {

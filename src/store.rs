@@ -47,11 +47,22 @@ impl Store {
     }
 
     pub fn check_root(&self) -> Result<()> {
-        ensure!(
-            fs::symlink_metadata(self.root.join("secrets"))
-                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
-            "store has no real secrets directory; run sec store init",
-        );
+        let secrets = self.root.join("secrets");
+        match fs::symlink_metadata(&secrets) {
+            Ok(metadata) => ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "expected a real directory at {secrets:?}. Point SEC_STORE_DIR to a store root with a real secrets/ directory"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                bail!(
+                    "store root {:?} has no secrets/ directory. Check the root with `sec store dir`. SEC_STORE_DIR must point to the directory containing secrets/. For a new store, run `sec store init`",
+                    self.root
+                );
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect store directory {secrets:?}"));
+            }
+        }
         Ok(())
     }
 }
@@ -64,22 +75,30 @@ pub fn personal() -> Result<PathBuf> {
 fn physical(path: PathBuf) -> Result<PathBuf> {
     match fs::canonicalize(&path) {
         Ok(value) => Ok(value),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(std::path::absolute(path)?),
-        Err(error) => Err(error.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::path::absolute(&path).with_context(|| format!("resolve store root {path:?}"))
+        }
+        Err(error) => Err(error).with_context(|| format!("resolve store root {path:?}")),
     }
 }
 
 pub fn project() -> Result<Option<PathBuf>> {
-    let cwd = env::current_dir()?.canonicalize()?;
+    let cwd =
+        env::current_dir().context("find the current directory for project store discovery")?;
+    let cwd = cwd
+        .canonicalize()
+        .with_context(|| format!("resolve current directory {cwd:?}"))?;
     for folder in cwd.ancestors() {
         let path = folder.join(".sec");
         match fs::symlink_metadata(&path) {
             Ok(info) if info.is_dir() && !info.file_type().is_symlink() => return Ok(Some(path)),
             Ok(_) => bail!(
-                "project .sec must be a real directory; use SEC_STORE_DIR for an explicit path"
+                "project store {path:?} must be a real directory. To select an explicit store root, set SEC_STORE_DIR"
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect project store {path:?}"));
+            }
         }
     }
     Ok(None)
@@ -87,13 +106,13 @@ pub fn project() -> Result<Option<PathBuf>> {
 
 pub fn selected() -> Result<Store> {
     let path = if let Some(path) = c::var("SEC_STORE_DIR") {
-        physical(path.into())?
+        physical(path.into()).context("resolve the store root selected by SEC_STORE_DIR")?
     } else if let Some(path) = project()? {
         path
     } else {
         ensure!(
             !c::on("SEC_STORE_REQUIRE_PROJECT"),
-            "no project store found"
+            "SEC_STORE_REQUIRE_PROJECT=1 and no .sec directory was found in the current directory or its parents. Run from the project, set SEC_STORE_DIR, or initialize the project with `sec store init --project`"
         );
         personal()?
     };
@@ -114,11 +133,14 @@ pub fn reference(value: &str) -> Result<(Option<&str>, &str)> {
     if let Some((alias, path)) = value.split_once("::") {
         ensure!(
             alias_ok(alias) && !path.contains(':'),
-            "invalid store reference {value:?}"
+            "invalid store reference {value:?}. Use ENTRY or ALIAS::ENTRY with a valid alias"
         );
         Ok((Some(alias), path))
     } else {
-        ensure!(!value.contains(':'), "invalid store reference {value:?}");
+        ensure!(
+            !value.contains(':'),
+            "invalid store reference {value:?}. Use ENTRY or ALIAS::ENTRY"
+        );
         Ok((None, value))
     }
 }
@@ -128,7 +150,7 @@ pub fn entry(value: &str) -> Result<&str> {
     c::managed(value)?;
     ensure!(
         !value.ends_with(".age") && value.rsplit('/').next() != Some(".recipients"),
-        "invalid secret name {value:?}"
+        "invalid secret name {value:?}. Use a relative entry name with at most one .age suffix and reserve .recipients for recipient policies"
     );
     Ok(value)
 }
@@ -143,7 +165,7 @@ fn aliases_file(data: &[u8]) -> Result<BTreeMap<String, String>> {
         let fields = line.split_whitespace().collect::<Vec<_>>();
         ensure!(
             fields.len() == 2 && alias_ok(fields[0]) && fields[0] != "personal",
-            "invalid store declaration at line {}",
+            "invalid store declaration at line {}. Use `ALIAS SOURCE` with an alias starting with a lowercase ASCII letter, followed by lowercase letters, digits, underscores, or hyphens. The alias `personal` is reserved",
             number + 1
         );
         let source = fields[1];
@@ -153,41 +175,49 @@ fn aliases_file(data: &[u8]) -> Result<BTreeMap<String, String>> {
                 || source.starts_with("file://~/")
                 || source.starts_with("git+ssh://")
                 || source.starts_with("git+https://"),
-            "unsupported store source at line {}",
+            "unsupported store source at line {}. Use file:///absolute/path, file://~/path, git+ssh://, or git+https://",
             number + 1
         );
         ensure!(
             aliases.insert(fields[0].into(), source.into()).is_none(),
-            "duplicate store alias at line {}",
+            "duplicate store alias {:?} at line {}. Keep one declaration per alias in this file",
+            fields[0],
             number + 1
         );
     }
     Ok(aliases)
 }
 
+fn read_aliases(path: &Path) -> Result<BTreeMap<String, String>> {
+    aliases_file(&c::optional(path, c::CONFIG)?.unwrap_or_default())
+        .with_context(|| format!("parse store aliases in {path:?}"))
+}
+
 pub fn aliases(store: &Store, project_only: bool) -> Result<BTreeMap<String, String>> {
     let mut list = BTreeMap::new();
     if !project_only && !is_personal(store) {
-        let data = c::optional(&personal()?.join("stores"), c::CONFIG)?.unwrap_or_default();
-        list.extend(aliases_file(&data)?);
+        list.extend(read_aliases(&personal()?.join("stores"))?);
     }
-    let data = c::optional(&store.root.join("stores"), c::CONFIG)?.unwrap_or_default();
-    list.extend(aliases_file(&data)?);
+    list.extend(read_aliases(&store.root.join("stores"))?);
     Ok(list)
 }
 
 pub fn source(store: &Store, alias: &str, project_only: bool) -> Result<String> {
-    ensure!(alias_ok(alias), "invalid store alias {alias:?}");
+    ensure!(
+        alias_ok(alias),
+        "invalid store alias {alias:?}. See `sec store stores --help` for the alias format"
+    );
     if alias == "personal" {
         return Ok("builtin-personal".into());
     }
     aliases(store, project_only)?
         .remove(alias)
-        .ok_or_else(|| anyhow!("unknown store alias {alias:?}"))
+        .with_context(|| format!("unknown store alias {alias:?} for {:?}. Run `sec store stores ls` or check the declarations in `sec store stores path`", store.root))
 }
 
 pub fn resolve(store: &Store, alias: &str, project_only: bool) -> Result<Store> {
     resolve_source(&source(store, alias, project_only)?, false)
+        .with_context(|| format!("open store alias {alias:?}"))
 }
 
 fn resolve_source(source: &str, update: bool) -> Result<Store> {
@@ -216,16 +246,12 @@ fn resolve_source(source: &str, update: bool) -> Result<Store> {
 }
 
 pub fn recipient_lines(value: &[u8]) -> Result<Vec<String>> {
-    let values = c::utf8(value)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    ensure!(!values.is_empty(), "recipient policy is empty");
-    for key in &values {
-        config::validate_recipient(key)?;
-    }
+    let mut values = Vec::new();
+    config::read_recipients(c::utf8(value)?, &mut values)?;
+    ensure!(
+        !values.is_empty(),
+        "recipient policy is empty. Add one public recipient per line"
+    );
     Ok(values)
 }
 
@@ -239,8 +265,20 @@ fn recipient_key(store: &Store, path: &Path, kind: &str) -> Result<Value> {
 }
 
 pub fn require_policy(store: &Store, path: &Path, kind: &str, approve: bool) -> Result<Vec<u8>> {
-    let data = c::read(path, c::CONFIG)?;
-    let recipients = recipient_lines(&data)?;
+    let (add_command, approve_command) = if kind == "git" {
+        ("sec git recipient add", "sec git recipient approve")
+    } else {
+        ("sec store policy add", "sec store policy approve")
+    };
+    let data = c::read(path, c::CONFIG).map_err(|error| {
+        if error.downcast_ref::<io::Error>().is_some_and(|cause| cause.kind() == io::ErrorKind::NotFound) {
+            error.context(format!("recipient policy {path:?} is missing. Check the selected path or add a public recipient with `{add_command}`"))
+        } else {
+            error
+        }
+    })?;
+    let recipients =
+        recipient_lines(&data).with_context(|| format!("parse recipient policy {path:?}"))?;
     let key = recipient_key(store, path, kind)?;
     let digest = c::sha(&data);
     if approve {
@@ -258,7 +296,7 @@ pub fn require_policy(store: &Store, path: &Path, kind: &str, approve: bool) -> 
         let record = c::record::<Value>("policy", &key)?.unwrap_or_default();
         ensure!(
             record["policy"] == digest,
-            "recipient policy requires approval: {path:?}"
+            "recipient policy {path:?} is new or changed. Review its public recipients, then run `{approve_command}` for this policy"
         );
     }
     Ok(data)
@@ -285,16 +323,16 @@ pub fn effective_policy(store: &Store, target: &Path) -> Result<Option<(PathBuf,
 fn encryption_policy(store: &Store, path: &Path) -> Result<Vec<u8>> {
     if let Some((file, data)) = effective_policy(store, path.parent().context("missing parent")?)? {
         if is_personal(store) {
-            recipient_lines(&data)?;
+            recipient_lines(&data).with_context(|| format!("parse recipient policy {file:?}"))?;
             return Ok(data);
         }
         return require_policy(store, &file, "store", false);
     }
     ensure!(
         is_personal(store) || c::on("SEC_STORE_ALLOW_SELF"),
-        "a project or team store needs an approved recipient policy"
+        "no recipient policy applies to {path:?}. Add the intended public recipients with `sec store policy add`, then review and approve that scope with `sec store policy approve`"
     );
-    platform::private_dir(&store.root)?;
+    platform::require_private_dir(&store.root)?;
     Ok(Vec::new())
 }
 
@@ -315,9 +353,9 @@ pub fn certify(store: &Store, path: &Path, value: &[u8], policy: Option<&[u8]>) 
 }
 
 pub fn attest(store: &Store, path: &Path, data: &[u8], staging: bool) -> Result<()> {
-    crypto::validate_cipher(data)?;
+    crypto::validate_cipher(data).with_context(|| format!("validate ciphertext {path:?}"))?;
     if is_personal(store) {
-        platform::private_dir(&store.root)?;
+        platform::require_private_dir(&store.root)?;
         return Ok(());
     }
     let policy = staging
@@ -337,7 +375,7 @@ pub fn attest(store: &Store, path: &Path, data: &[u8], staging: bool) -> Result<
         return Ok(());
     }
     bail!(
-        "unattested ciphertext {path:?}; verify provenance or run sec store check --attest after review"
+        "ciphertext {path:?} has no matching attestation or trusted signed Git revision. Verify its provenance before recording an attestation with `sec store check --attest`"
     );
 }
 
@@ -352,9 +390,16 @@ pub fn get(store: &Store, name: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>
     if c::var("SEC_STORE_DEBUG").is_some() {
         eprintln!("sec store: reading {path:?}");
     }
-    let cipher = c::read(&path, c::CIPHER)?;
+    let cipher = c::read(&path, c::CIPHER).map_err(|error| {
+        if error.downcast_ref::<io::Error>().is_some_and(|cause| cause.kind() == io::ErrorKind::NotFound) {
+            error.context(format!("entry {name:?} is missing from store {:?}. Check the name with `sec store ls`, or use `sec store ls ALIAS::` for an aliased store", store.root))
+        } else {
+            error
+        }
+    })?;
     attest(store, &path, &cipher, false)?;
     crypto::decrypt_data(&cipher, limit)
+        .with_context(|| format!("decrypt store entry {name:?} at {path:?}"))
 }
 
 fn encrypt(store: &Store, path: &Path, expected: Option<&[u8]>, data: &[u8]) -> Result<()> {
@@ -376,13 +421,16 @@ fn encrypt(store: &Store, path: &Path, expected: Option<&[u8]>, data: &[u8]) -> 
     } else {
         recipient_lines(&policy)?
     };
-    let value = crypto::encrypt_keys(data, &values, legacy.as_deref(), c::on("SEC_ARMOR"))?;
+    let value = crypto::encrypt_keys(data, &values, legacy.as_deref(), c::on("SEC_ARMOR"))
+        .with_context(|| format!("encrypt store entry at {path:?}"))?;
     ensure!(
         encryption_policy(store, path)? == policy,
-        "recipient policy changed during encryption"
+        "recipient policy changed while encrypting {path:?}. Review the current policy and approve any intended changes before retrying"
     );
     platform::atomic_replace(path, expected, &value)?;
-    certify(store, path, &value, Some(&policy))
+    certify(store, path, &value, Some(&policy)).with_context(|| {
+        format!("saved encrypted entry at {path:?} but could not record its attestation")
+    })
 }
 
 fn initialize(store: &Store) -> Result<()> {
@@ -427,7 +475,9 @@ pub fn list(store: &Store, prefix: &str) -> Result<Vec<String>> {
     }
     let root = store.root.join("secrets");
     let folder = root.join(prefix);
-    let files = c::lines(&folder)?;
+    let files = c::lines(&folder).with_context(|| {
+        format!("list entries under {folder:?}. Check the prefix with `sec store ls`")
+    })?;
     Ok(files
         .iter()
         .filter_map(|(name, _)| name.strip_suffix(".age"))
@@ -460,13 +510,17 @@ fn search(pattern: &str, entries: Vec<String>) -> Result<i32> {
             Ok(0)
         }
         Some(1) => Ok(1),
-        _ => bail!("grep exited with {}", result.status),
+        _ => bail!(
+            "grep exited with {} while searching entry names. Check the regular expression and grep's stderr",
+            result.status
+        ),
     }
 }
 
 #[cfg(windows)]
 fn search(pattern: &str, entries: Vec<String>) -> Result<i32> {
-    let regex = regex::Regex::new(pattern)?;
+    let regex = regex::Regex::new(pattern)
+        .context("compile the store search regular expression. Check `sec store search --help`")?;
     let mut found = false;
     for entry in entries {
         if regex.is_match(&entry) {
@@ -498,10 +552,14 @@ fn scope(store: &Store, target: &str) -> Result<PathBuf> {
         );
     }
     if forced_entry || (secret && !forced_directory) {
-        ensure!(secret, "unknown secret {target:?}");
+        ensure!(
+            secret,
+            "entry {target:?} does not exist in {:?}. Use `sec store ls` to check the name or suffix a directory scope with /",
+            store.root
+        );
         ensure!(
             forced_entry || exists.is_none(),
-            "ambiguous scope; use NAME/ or NAME.age"
+            "scope {target:?} matches both a directory and an entry. Use NAME/ for the directory or NAME.age for the entry"
         );
         Ok(path.parent().unwrap().to_owned())
     } else {
@@ -514,7 +572,7 @@ fn policy(store: &Store, args: &[String]) -> Result<()> {
     let what = args
         .first()
         .map(String::as_str)
-        .context("specify a policy command")?;
+        .ok_or_else(|| crate::help::invalid_arguments(&["store", "policy"]))?;
     let target = args.get(1).map(String::as_str).unwrap_or(".");
     if matches!(what, "show" | "path")
         || !matches!(
@@ -574,11 +632,16 @@ fn policy(store: &Store, args: &[String]) -> Result<()> {
     let changed = if what == "edit" {
         c::edit(&path, old, "SEC_STORE_EDITOR", false)?
     } else {
-        let key = args.get(2).context("specify SCOPE and RECIPIENT")?;
-        ensure!(args.len() == 3, "expected a single recipient");
+        let key = args
+            .get(2)
+            .filter(|_| args.len() == 3)
+            .ok_or_else(|| crate::help::invalid_arguments(&["store", "policy", what]))?;
         let key = if key == "self" {
             let values = config::public_recipients()?;
-            ensure!(values.len() == 1, "self needs exactly one recipient");
+            ensure!(
+                values.len() == 1,
+                "`self` resolves to multiple public recipients. Pass the intended recipient explicitly"
+            );
             values[0].clone()
         } else {
             let values = recipient_lines(key.as_bytes())?;
@@ -595,7 +658,10 @@ fn policy(store: &Store, args: &[String]) -> Result<()> {
             }
             lines.push(key);
         } else {
-            ensure!(lines.contains(&key), "recipient is absent from exact scope");
+            ensure!(
+                lines.contains(&key),
+                "recipient is absent from {path:?}. Use `sec store policy path SCOPE` to check whether the entry inherits a policy from another directory"
+            );
             lines.retain(|line| line != &key);
         }
         (lines.join("\n") + "\n").into_bytes()
@@ -603,7 +669,8 @@ fn policy(store: &Store, args: &[String]) -> Result<()> {
     if old == changed {
         return Ok(());
     }
-    recipient_lines(&changed)?;
+    recipient_lines(&changed)
+        .with_context(|| format!("validate edited recipient policy {path:?}"))?;
     platform::atomic_replace(&path, before.as_deref(), &changed)?;
     Ok(())
 }
@@ -619,7 +686,8 @@ fn rekey(store: &Store, prefix: &str) -> Result<()> {
             let path = store.path(&name)?;
             let current = c::read(&path, c::CIPHER)?;
             attest(store, &path, &current, false)?;
-            let plaintext = crypto::decrypt_data(&current, c::SECRET)?;
+            let plaintext = crypto::decrypt_data(&current, c::SECRET)
+                .context("decrypt the existing entry before re-encrypting")?;
             encrypt(store, &path, Some(&current), &plaintext)
         })();
         if let Err(error) = result {
@@ -629,7 +697,10 @@ fn rekey(store: &Store, prefix: &str) -> Result<()> {
             eprintln!("sec-store: {name:?} rekeyed");
         }
     }
-    ensure!(failures == 0, "{failures} entries could not be rekeyed");
+    ensure!(
+        failures == 0,
+        "could not rekey {failures} entries. Review the errors above before retrying"
+    );
     Ok(())
 }
 
@@ -649,19 +720,23 @@ fn check(store: &Store, args: &[String]) -> Result<()> {
             _ => bail!("unknown check option {flag:?}. Run sec store check --help"),
         }
     }
+    store.check_root()?;
     let mut errors = 0;
     for (name, path) in c::lines(&store.root.join("secrets"))? {
         let result = (|| -> Result<()> {
             if name.rsplit('/').next() == Some(".recipients") {
                 recipient_lines(&c::read(&path, c::CONFIG)?)?;
             } else {
-                ensure!(name.ends_with(".age"), "unmanaged file");
+                ensure!(
+                    name.ends_with(".age"),
+                    "unmanaged file under secrets/. Use `sec store put` to write age-encrypted entries"
+                );
                 let data = c::read(&path, c::CIPHER)?;
                 crypto::validate_cipher(&data)?;
                 if decrypt {
                     match crypto::decrypt_data(&data, c::SECRET) {
                         Err(error) if !strict => {
-                            println!("WARN   {name}  cannot decrypt: {error}");
+                            println!("WARN   {name}  cannot decrypt: {error:#}");
                             return Ok(());
                         }
                         outcome => {
@@ -681,12 +756,18 @@ fn check(store: &Store, args: &[String]) -> Result<()> {
             errors += 1;
         }
     }
-    ensure!(errors == 0, "{errors} store checks failed");
+    ensure!(
+        errors == 0,
+        "{errors} checks failed in store {:?}. Review the entry and policy diagnostics in the check output",
+        store.root
+    );
     Ok(())
 }
 
 pub fn cli(args: &[String]) -> Result<i32> {
-    let (action, args) = args.split_first().context("specify a store command")?;
+    let (action, args) = args
+        .split_first()
+        .ok_or_else(|| crate::help::invalid_arguments(&["store"]))?;
     let action = action.as_str();
     if matches!(action, "version" | "--version" | "-V") {
         println!("sec-store {}", env!("CARGO_PKG_VERSION"));
@@ -697,6 +778,9 @@ pub fn cli(args: &[String]) -> Result<i32> {
     }
     if matches!(action, "fzf" | "otp" | "type") {
         return crate::desktop::cli(action, args);
+    }
+    if !crate::help::has_subcommand("store", action) {
+        return Err(crate::help::invalid_arguments(&["store"]));
     }
     let store = if action == "init" && args == ["--project"] {
         Store::local(env::current_dir()?.canonicalize()?.join(".sec"))?
@@ -721,7 +805,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
         ("dir", [flag]) if flag == "--project" => {
             ensure!(
                 project()?.is_some_and(|root| root == store.root),
-                "selected store is not the current project's .sec"
+                "selected store {:?} is outside the current project's .sec selection. Check SEC_STORE_DIR and run from the project directory",
+                store.root
             );
             println!("{}", store.root.display());
         }
@@ -743,7 +828,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
             let plaintext = Zeroizing::new(if let Some(file) = args.get(1) {
                 c::read(Path::new(file), c::SECRET)?
             } else {
-                c::bounded(io::stdin().lock(), c::SECRET)?
+                c::bounded(io::stdin().lock(), c::SECRET)
+                    .with_context(|| format!("read standard input for store entry {name:?}"))?
             });
             encrypt(&store, &path, current.as_deref(), &plaintext)?;
             eprintln!("sec-store: {name:?} stored");
@@ -751,11 +837,15 @@ pub fn cli(args: &[String]) -> Result<i32> {
         ("get" | "get1", [name]) => {
             let (store, path) = read_store(&store, name)?;
             let data = get(&store, &path, c::SECRET)?;
-            io::stdout().write_all(if action == "get1" {
-                crate::desktop::first_line(&data)
-            } else {
-                &data
-            })?;
+            io::stdout()
+                .write_all(if action == "get1" {
+                    crate::desktop::first_line(&data)
+                } else {
+                    &data
+                })
+                .with_context(|| {
+                    format!("write decrypted store entry {path:?} to standard output")
+                })?;
         }
         ("edit", [name]) => {
             store.check_root()?;
@@ -764,7 +854,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
             let current = c::optional(&path, c::CIPHER)?;
             let plain = if let Some(cipher) = &current {
                 attest(&store, &path, cipher, false)?;
-                crypto::decrypt_data(cipher, c::SECRET)?
+                crypto::decrypt_data(cipher, c::SECRET)
+                    .with_context(|| format!("decrypt store entry {name:?} for editing"))?
             } else {
                 Zeroizing::new(Vec::new())
             };
@@ -807,14 +898,15 @@ pub fn cli(args: &[String]) -> Result<i32> {
                 "SEC_STORE_EDITOR",
                 false,
             )?;
-            aliases_file(&changed)?;
+            aliases_file(&changed)
+                .with_context(|| format!("validate edited store aliases in {target:?}"))?;
             platform::atomic_replace(&target, before.as_deref(), &changed)?;
         }
         ("update", [alias]) if alias == "--all" => {
-            let data = c::optional(&store.root.join("stores"), c::CONFIG)?.unwrap_or_default();
-            for (alias, source) in aliases_file(&data)? {
+            for (alias, source) in read_aliases(&store.root.join("stores"))? {
                 if source.starts_with("git+") {
-                    resolve_source(&source, true)?;
+                    resolve_source(&source, true)
+                        .with_context(|| format!("update store alias {alias:?}"))?;
                     eprintln!("sec-store: updated {alias:?}");
                 }
             }
@@ -823,7 +915,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
             resolve_source(
                 &source(&store, alias, c::on("SEC_STORE_PROJECT_ONLY"))?,
                 true,
-            )?;
+            )
+            .with_context(|| format!("update store alias {alias:?}"))?;
         }
         ("cache", [cmd]) if cmd == "prune" => remote::prune()?,
         ("git" | "g", args) => {
@@ -831,7 +924,13 @@ pub fn cli(args: &[String]) -> Result<i32> {
             return git::forward(&store.root, if args.is_empty() { &defaults } else { args });
         }
         ("y", args) => git::sync_store(&store, args)?,
-        _ => bail!("invalid store command or arguments. Run sec store --help"),
+        _ => {
+            return Err(crate::help::invalid_arguments(&[
+                "store",
+                action,
+                args.first().map_or("", String::as_str),
+            ]));
+        }
     }
     Ok(0)
 }

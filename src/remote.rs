@@ -22,14 +22,16 @@ fn parse(source: &str) -> Result<(&str, String)> {
     let url = base
         .strip_prefix("git+ssh://")
         .or_else(|| base.strip_prefix("git+https://"))
-        .context("unsupported Git store URL")?;
+        .context("unsupported remote store URL. Use git+ssh://HOST/PATH or git+https://HOST/PATH. See `sec store remote-git --help`")?;
     ensure!(
         !base
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '?'),
-        "invalid Git URL characters"
+        "remote store URL contains unsupported characters. Check for whitespace, control characters, backslashes, or a query string"
     );
-    let (host, path) = url.split_once('/').context("Git URL needs a path")?;
+    let (host, path) = url
+        .split_once('/')
+        .context("remote store URL must include a host and repository path")?;
     let (user, server) = host.rsplit_once('@').unwrap_or(("", host));
     ensure!(
         !server.is_empty()
@@ -39,11 +41,11 @@ fn parse(source: &str) -> Result<(&str, String)> {
             && !user.starts_with('-')
             && !user.contains([':', '%', '@'])
             && (!base.starts_with("git+https://") || !host.contains('@')),
-        "invalid host or user in Git URL"
+        "invalid host, user, or repository path in remote store URL. Use a nonempty host and path, and supply a username only for SSH"
     );
     ensure!(
         !source.contains('#') || git::valid_oid(pin),
-        "pin a full Git commit ID"
+        "remote commit pin after # must be a full 40- or 64-character hexadecimal commit ID"
     );
     Ok((base, pin.to_ascii_lowercase()))
 }
@@ -51,18 +53,21 @@ fn parse(source: &str) -> Result<(&str, String)> {
 fn authorization(origin: &str, pin: &str) -> Result<Value> {
     c::record("remote", &[origin, pin])?
         .or(c::record("remote", &[origin, "signed"])?)
-        .with_context(|| {
-            format!("unapproved remote {origin:?}; use sec store remote-git trust SOURCE")
-        })
+        .context("remote store has no matching approval for this source and pin. Verify both, then see `sec store remote-git trust --help` for pinned or SSH-signed trust")
 }
 
 fn cache() -> Result<PathBuf> {
-    let directory = c::var("SEC_STORE_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(c::base("XDG_CACHE_HOME", ".cache", "LOCALAPPDATA")?.join("sec/stores"));
+    let directory = match c::var("SEC_STORE_CACHE_DIR") {
+        Some(path) => PathBuf::from(path),
+        None => c::base("XDG_CACHE_HOME", ".cache", "LOCALAPPDATA")?.join("sec/stores"),
+    };
     platform::create_dirs(&directory)?;
-    platform::private_dir(&directory)?;
-    Ok(directory.canonicalize()?)
+    platform::require_private_dir(&directory).context(
+        "check the remote store cache. Set SEC_STORE_CACHE_DIR to a private directory if needed",
+    )?;
+    directory
+        .canonicalize()
+        .with_context(|| format!("resolve remote store cache {directory:?}"))
 }
 
 fn cache_lock(root: &Path) -> Result<File> {
@@ -72,10 +77,17 @@ fn cache_lock(root: &Path) -> Result<File> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let _ = c::write_new(&file, b"");
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("validate remote cache lock {file:?}"));
+        }
     }
-    let lock = OpenOptions::new().read(true).write(true).open(&file)?;
-    lock.lock()?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)
+        .with_context(|| format!("open remote cache lock {file:?}"))?;
+    lock.lock()
+        .with_context(|| format!("acquire remote cache lock {file:?}"))?;
     Ok(lock)
 }
 
@@ -85,11 +97,17 @@ fn snapshot_name(name: &str) -> bool {
 }
 
 fn pointer(path: &Path) -> Result<Option<String>> {
-    let Some(current) = c::optional(&path.join("current"), 128)? else {
+    let pointer = path.join("current");
+    let Some(current) = c::optional(&pointer, 128)? else {
         return Ok(None);
     };
-    let current = c::utf8(&current)?.trim_end_matches(['\r', '\n']);
-    ensure!(snapshot_name(current), "invalid snapshot pointer");
+    let current = c::utf8(&current)
+        .with_context(|| format!("read remote snapshot pointer {pointer:?}"))?
+        .trim_end_matches(['\r', '\n']);
+    ensure!(
+        snapshot_name(current),
+        "invalid snapshot pointer in {pointer:?}. Check the remote cache for damage and recover it from a trusted source"
+    );
     Ok(Some(current.into()))
 }
 
@@ -113,10 +131,12 @@ fn cache_size(root: &Path) -> Result<u64> {
 
 pub fn lease(store: &Store) -> Result<File> {
     let file = platform::lease_file(&store.root)?;
-    file.lock_shared()?;
+    file.lock_shared()
+        .with_context(|| format!("lock cached snapshot {:?}", store.root))?;
     ensure!(
         store.root.is_dir(),
-        "snapshot changed while it was acquired"
+        "cached snapshot {:?} changed while it was being opened. Retry the store operation",
+        store.root
     );
     Ok(file)
 }
@@ -128,16 +148,16 @@ fn verify(
     path: &Path,
     materialize: bool,
 ) -> Result<String> {
-    platform::private_dir(path)?;
+    platform::require_private_dir(path)?;
     let repository = path.join(".sec-remote-git");
-    platform::private_dir(&repository)?;
+    platform::require_private_dir(&repository)?;
     let git = Git::isolated(&repository);
     let commit = if materialize {
         git.text(&["rev-parse", "FETCH_HEAD^{commit}"])?
     } else {
         ensure!(
             c::utf8(&c::read(&path.join(".sec-remote-source"), c::CONFIG)?)?.trim_end() == origin,
-            "snapshot origin mismatch"
+            "snapshot {path:?} records a different source. Check the requested source and the cache location"
         );
         c::utf8(&c::read(&path.join(".sec-remote-commit"), 128)?)?
             .trim_end()
@@ -145,17 +165,21 @@ fn verify(
     };
     ensure!(
         git::valid_oid(&commit) && (pin.is_empty() || commit == pin),
-        "snapshot commit does not match its pin"
+        "snapshot {path:?} has an invalid commit ID or differs from the requested pin. Verify the configured revision and snapshot source"
     );
     if let Some(keys) = trust["signers"].as_str() {
-        git::verify_commit(&git, &commit, &STANDARD.decode(keys)?)?;
+        let signers = STANDARD.decode(keys).map_err(|_| anyhow::anyhow!("the stored remote signer policy is invalid. Restore a trusted approval record or review and authorize the source again"))?;
+        git::verify_commit(&git, &commit, &signers)?;
     } else {
-        ensure!(trust["pin"] == commit, "snapshot has an unapproved commit");
+        ensure!(
+            trust["pin"] == commit,
+            "commit {commit} differs from the approved revision. Verify the source and intended revision before changing its approval"
+        );
     }
     let files = git::tree(&git, &commit, "")?;
     ensure!(
         files.iter().any(|(name, _)| name.starts_with("secrets/")),
-        "verified remote has no managed secrets"
+        "verified commit {commit} has no managed paths under secrets/. Check the selected revision and store layout"
     );
     if materialize {
         for (name, data) in &files {
@@ -184,7 +208,10 @@ fn verify(
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 snapshot path"))?;
             let kind = item.file_type()?;
-            ensure!(!kind.is_symlink(), "symlink in verified snapshot");
+            ensure!(
+                !kind.is_symlink(),
+                "snapshot {path:?} contains symlink {name:?}. Restore the snapshot from its verified Git source"
+            );
             match name.as_str() {
                 ".sec-remote-git" if kind.is_dir() => {}
                 ".sec-remote-source" | ".sec-remote-commit" if kind.is_file() => {}
@@ -201,12 +228,12 @@ fn verify(
         }
         ensure!(
             actual.iter().map(String::as_str).collect::<BTreeSet<_>>() == expected,
-            "snapshot has unexpected or missing files"
+            "snapshot {path:?} has unexpected or missing files. Compare it with verified commit {commit}"
         );
         for (name, bytes) in &files {
             ensure!(
                 c::read(&path.join(name), c::CIPHER)? == *bytes,
-                "snapshot differs from its verified tree at {name:?}"
+                "file {name:?} in snapshot {path:?} differs from verified commit {commit}. Restore the snapshot from its verified Git source"
             );
         }
         let store = Store {
@@ -232,11 +259,11 @@ fn fetch(
 ) -> Result<String> {
     ensure!(
         !c::on("SEC_STORE_OFFLINE"),
-        "remote store unavailable in offline mode"
+        "this operation requires a fetch, but SEC_STORE_OFFLINE=1. Use an existing verified snapshot or unset SEC_STORE_OFFLINE when the trusted remote is reachable"
     );
     ensure!(
         fs::read_dir(path)?.next().is_none(),
-        "snapshot destination must be empty"
+        "snapshot destination {path:?} must be empty. Choose a new private directory"
     );
     let repository = path.join(".sec-remote-git");
     let mut init = vec!["init", "--quiet", "--bare", "--template="];
@@ -246,7 +273,7 @@ fn fetch(
     let name = c::path_string(&repository)?;
     init.push(&name);
     Git::isolated(path).run(&init)?;
-    platform::private_dir(&repository)?;
+    platform::require_private_dir(&repository)?;
     let git = Git::isolated(&repository);
     let depth = if pin.is_empty() && previous.is_some() {
         "64"
@@ -264,14 +291,21 @@ fn fetch(
         "--",
         &origin[4..],
         target,
-    ])?;
+    ]).with_context(|| {
+        let transport_checks = if origin.starts_with("git+ssh://") {
+            "Check Git's stderr, the repository path, your SSH credentials, and its trusted host key"
+        } else {
+            "Check Git's stderr, the repository path, HTTPS credentials, and the TLS certificate chain"
+        };
+        format!("fetch remote store revision {target}. {transport_checks}")
+    })?;
     let commit = verify(origin, pin, trust, path, true)?;
     if pin.is_empty()
         && let Some(old) = previous
     {
         ensure!(
             git::valid_oid(old) && git.status(&["merge-base", "--is-ancestor", old, &commit])?,
-            "remote history does not advance the last accepted snapshot"
+            "fetched commit {commit} could not be verified as a descendant of the last accepted snapshot. Check for remote history rewrites or a gap beyond the 64-commit fetch depth"
         );
     }
     Ok(commit)
@@ -289,11 +323,12 @@ pub fn resolve(source: &str, update: bool) -> Result<Store> {
     ensure!(git::valid_oid(id), "invalid source identifier");
     let parent = root.join(id);
     platform::create_dirs(&parent)?;
-    platform::private_dir(&parent)?;
+    platform::require_private_dir(&parent)?;
     let current = pointer(&parent)?;
     if !update && let Some(name) = current {
         let path = parent.join(name);
-        verify(origin, &pin, &trust, &path, false)?;
+        verify(origin, &pin, &trust, &path, false)
+            .with_context(|| format!("verify cached store snapshot {path:?}"))?;
         return Ok(Store {
             root: path,
             origin: origin.into(),
@@ -302,7 +337,7 @@ pub fn resolve(source: &str, update: bool) -> Result<Store> {
     }
     ensure!(
         cache_size(&root)? < 256 * c::CONFIG as u64,
-        "remote cache quota reached; run sec store cache prune"
+        "remote cache {root:?} has reached its 256 MiB limit. Run `sec store cache prune` to remove obsolete snapshots"
     );
     let mut previous = c::record::<Value>("remote-head", &origin)?
         .and_then(|record| record["commit"].as_str().map(str::to_owned));
@@ -314,11 +349,12 @@ pub fn resolve(source: &str, update: bool) -> Result<Store> {
     }
     let temporary = tempfile::Builder::new()
         .prefix(".fetch.")
-        .tempdir_in(&parent)?;
+        .tempdir_in(&parent)
+        .with_context(|| format!("create a temporary snapshot in {parent:?}"))?;
     let commit = fetch(origin, &pin, &trust, temporary.path(), previous.as_deref())?;
     ensure!(
         cache_size(&root)? <= 256 * c::CONFIG as u64,
-        "new snapshot would exceed the cache quota"
+        "new snapshot would exceed the 256 MiB limit for remote cache {root:?}. Run `sec store cache prune` or reduce the size of the upstream store"
     );
     let token = temporary.path().file_name().unwrap().to_string_lossy();
     let name = format!(
@@ -329,7 +365,8 @@ pub fn resolve(source: &str, update: bool) -> Result<Store> {
     );
     ensure!(snapshot_name(&name), "invalid snapshot name");
     let path = parent.join(&name);
-    fs::rename(temporary.path(), &path)?;
+    fs::rename(temporary.path(), &path)
+        .with_context(|| format!("publish the verified snapshot at {path:?}"))?;
     verify(origin, &pin, &trust, &path, false)?;
     if pin.is_empty() {
         c::write_record("remote-head", &origin, &json!({"commit": commit}))?;
@@ -353,7 +390,7 @@ pub fn prune() -> Result<()> {
 }
 
 fn prune_path(cache: &Path) -> Result<()> {
-    platform::private_dir(cache)?;
+    platform::require_private_dir(cache)?;
     let _lock = cache_lock(cache)?;
     for item in fs::read_dir(cache)? {
         let item = item?;
@@ -361,7 +398,7 @@ fn prune_path(cache: &Path) -> Result<()> {
             continue;
         }
         let parent = item.path();
-        platform::private_dir(&parent)?;
+        platform::require_private_dir(&parent)?;
         let Some(current) = pointer(&parent)? else {
             continue;
         };
@@ -373,16 +410,20 @@ fn prune_path(cache: &Path) -> Result<()> {
                 continue;
             }
             let path = snapshot.path();
-            platform::private_dir(&path)?;
+            platform::require_private_dir(&path)?;
             let file = platform::lease_file(&path)?;
             match file.try_lock() {
                 Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(error)
+                        .with_context(|| format!("lock obsolete snapshot {path:?} for pruning"));
+                }
                 Ok(()) => {}
             }
             #[cfg(windows)]
             drop(file); // The cache lock prevents concurrent resolution throughout removal.
-            fs::remove_dir_all(&path)?;
+            fs::remove_dir_all(&path)
+                .with_context(|| format!("prune obsolete snapshot {path:?}"))?;
             println!("removed {}", path.display());
         }
     }
@@ -413,7 +454,7 @@ pub fn cli(args: &[String]) -> Result<i32> {
             } else {
                 ensure!(
                     args.len() == 2 && !pin.is_empty(),
-                    "use an exact commit pin or --signed"
+                    "remote trust requires SOURCE#COMMIT or SOURCE --signed. See `sec store remote-git trust --help`"
                 );
                 c::confirm(
                     "Trust this exact Git store revision",
@@ -425,8 +466,9 @@ pub fn cli(args: &[String]) -> Result<i32> {
         [cmd, source, path] if matches!(cmd.as_str(), "fetch" | "update" | "check") => {
             let (origin, pin) = parse(source)?;
             let trust = authorization(origin, &pin)?;
-            let path = PathBuf::from(path).canonicalize()?;
-            platform::private_dir(&path)?;
+            let path = PathBuf::from(path).canonicalize()
+                .with_context(|| format!("resolve snapshot directory {path:?} for {cmd}. Supply an existing private directory"))?;
+            platform::require_private_dir(&path)?;
             if cmd == "check" {
                 verify(origin, &pin, &trust, &path, false)?;
             } else {
@@ -438,7 +480,13 @@ pub fn cli(args: &[String]) -> Result<i32> {
                 }
             }
         }
-        _ => bail!("invalid remote Git command or arguments. Run sec store remote-git --help"),
+        _ => {
+            return Err(crate::help::invalid_arguments(&[
+                "store",
+                "remote-git",
+                args.first().map_or("", String::as_str),
+            ]));
+        }
     }
     Ok(0)
 }

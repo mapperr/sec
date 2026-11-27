@@ -112,21 +112,38 @@ impl<'a> Git<'a> {
     }
 
     pub fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
-        c::run(&mut self.command(args), None, c::CIPHER)
+        self.run_with_input(args, None)
     }
 
     pub fn input(&self, args: &[&str], input: Vec<u8>) -> Result<Vec<u8>> {
-        c::run(&mut self.command(args), Some(input), c::CIPHER)
+        self.run_with_input(args, Some(input))
+    }
+
+    fn run_with_input(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        c::run(&mut self.command(args), input, c::CIPHER).with_context(|| self.operation(args))
+    }
+
+    fn operation(&self, mut args: &[&str]) -> String {
+        while let ["-c", _, rest @ ..] = args {
+            args = rest;
+        }
+        format!(
+            "run `git {}` in {:?}",
+            args.first().unwrap_or(&""),
+            self.root
+        )
     }
 
     pub fn text(&self, args: &[&str]) -> Result<String> {
-        Ok(c::utf8(&self.run(args)?)?
+        Ok(c::utf8(&self.run(args)?)
+            .with_context(|| self.operation(args))?
             .trim_end_matches(['\r', '\n'])
             .to_owned())
     }
 
     pub fn optional(&self, args: &[&str]) -> Result<Option<Vec<u8>>> {
-        let result = c::capture(&mut self.command(args), None, c::CIPHER, Some(60))?;
+        let result = c::capture(&mut self.command(args), None, c::CIPHER, Some(60))
+            .with_context(|| self.operation(args))?;
         Ok(result.status.success().then_some(result.out))
     }
 
@@ -138,7 +155,12 @@ impl<'a> Git<'a> {
 pub fn forward(root: &Path, args: &[String]) -> Result<i32> {
     let status = Git::local(root)
         .command(&args.iter().map(String::as_str).collect::<Vec<_>>())
-        .status()?;
+        .status()
+        .with_context(|| {
+            format!(
+                "start Git in {root:?}. Check the directory and make sure Git is available on PATH"
+            )
+        })?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -147,11 +169,15 @@ pub fn valid_oid(oid: &str) -> bool {
 }
 
 pub fn signers() -> Result<Vec<u8>> {
-    let path =
-        PathBuf::from(c::var("SEC_GIT_ALLOWED_SIGNERS").context("set SEC_GIT_ALLOWED_SIGNERS")?);
-    ensure!(path.is_absolute(), "signer policy must be an absolute path");
+    let path = PathBuf::from(c::var("SEC_GIT_ALLOWED_SIGNERS")
+        .context("SEC_GIT_ALLOWED_SIGNERS is unset. Set it to the absolute path of your trusted OpenSSH allowed-signers file")?);
+    ensure!(
+        path.is_absolute(),
+        "SEC_GIT_ALLOWED_SIGNERS points to {path:?}. Set it to an absolute path"
+    );
     // Owners can publish public trust roots, but group/other writers cannot.
     crate::platform::read_trusted(&path, c::CONFIG)
+        .context("load the signer policy selected by SEC_GIT_ALLOWED_SIGNERS")
 }
 
 pub fn verify_commit(git: &Git<'_>, oid: &str, signers: &[u8]) -> Result<()> {
@@ -165,7 +191,7 @@ pub fn verify_commit(git: &Git<'_>, oid: &str, signers: &[u8]) -> Result<()> {
             |line| line.starts_with(b"gpgsig -----BEGIN SSH SIGNATURE-----")
                 || line.starts_with(b"gpgsig-sha256 -----BEGIN SSH SIGNATURE-----")
         ),
-        "commit has no SSH signature"
+        "commit {oid} has no SSH signature. Verify that the expected revision was signed with an authorized SSH key"
     );
     let temporary = c::workspace(None)?;
     let allowed = temporary.path().join("allowed");
@@ -180,14 +206,21 @@ pub fn verify_commit(git: &Git<'_>, oid: &str, signers: &[u8]) -> Result<()> {
             "verify-commit",
             oid
         ])?,
-        "commit signature is not trusted"
+        "could not verify the SSH signature on commit {oid}. Check Git's stderr, ssh-keygen on PATH, and whether the trusted allowed-signers file authorizes the expected key"
     );
     Ok(())
 }
 
 fn root_path() -> Result<PathBuf> {
-    let cwd = env::current_dir()?;
-    Ok(PathBuf::from(Git::local(&cwd).text(&["rev-parse", "--show-toplevel"])?).canonicalize()?)
+    let cwd =
+        env::current_dir().context("find the current directory for Git checkout discovery")?;
+    let root = PathBuf::from(
+        Git::local(&cwd)
+            .text(&["rev-parse", "--show-toplevel"])
+            .context("find the Git worktree. Run `sec git` from inside a Git checkout")?,
+    );
+    root.canonicalize()
+        .with_context(|| format!("resolve Git worktree {root:?}"))
 }
 
 enum Kind {
@@ -208,7 +241,9 @@ fn layout(path: &str) -> Result<Kind> {
     {
         Ok(Kind::Metadata)
     } else {
-        bail!("unmanaged file in store: {path:?}");
+        bail!(
+            "unmanaged store path {path:?}. Check the managed layout in `sec store --help` and keep secret entries encrypted under secrets/"
+        );
     }
 }
 
@@ -251,7 +286,10 @@ pub fn tree(git: &Git<'_>, oid: &str, prefix: &str) -> Result<Vec<(String, Vec<u
         args.extend(["--", prefix.trim_end_matches('/')]);
     }
     let data = git.run(&args)?;
-    ensure!(data.len() <= c::CONFIG, "tree exceeds the path limit");
+    ensure!(
+        data.len() <= c::CONFIG,
+        "path listing for commit {oid} exceeds 1 MiB. Reduce the number or length of store paths"
+    );
     let mut total = 0;
     let mut result = Vec::new();
     for row in names(&data)? {
@@ -262,20 +300,29 @@ pub fn tree(git: &Git<'_>, oid: &str, prefix: &str) -> Result<Vec<(String, Vec<u
                 && matches!(info[0], "100644" | "100755")
                 && info[1] == "blob"
                 && valid_oid(info[2]),
-            "store contains a symlink, submodule or unsupported mode"
+            "store path {path:?} in commit {oid} must be a regular Git blob. Replace symlinks and submodules with regular files"
         );
         let path = path
             .strip_prefix(prefix)
             .context("tree path escaped the store")?;
         let kind = layout(path)?;
-        let size: usize = git.text(&["cat-file", "-s", info[2]])?.parse()?;
+        let size: usize = git
+            .text(&["cat-file", "-s", info[2]])?
+            .parse()
+            .with_context(|| format!("read blob size for {path:?} in commit {oid}"))?;
         total += size.min(64 * c::CONFIG + 1);
         ensure!(
-            size <= limit(&kind) && total <= 64 * c::CONFIG,
-            "store exceeds the size limit"
+            size <= limit(&kind),
+            "file {path:?} in commit {oid} is {size} bytes and exceeds the limit of {} bytes",
+            limit(&kind)
+        );
+        ensure!(
+            total <= 64 * c::CONFIG,
+            "store in commit {oid} exceeds the total limit of 64 MiB at {path:?}"
         );
         let bytes = git.run(&["cat-file", "blob", info[2]])?;
-        validate(&kind, &bytes)?;
+        validate(&kind, &bytes)
+            .with_context(|| format!("validate store path {path:?} in commit {oid}"))?;
         result.push((path.into(), bytes));
     }
     Ok(result)
@@ -323,7 +370,7 @@ fn protect_policy(root: &Store, path: &Path, value: &[u8]) -> Result<()> {
     if !store::is_personal(root) {
         ensure!(
             store::require_policy(root, path, "store", false)? == value,
-            "policy changed during validation"
+            "recipient policy {path:?} changed during validation. Review its current contents before retrying"
         );
     }
     Ok(())
@@ -340,7 +387,11 @@ pub fn stage_store(store: &Store) -> Result<()> {
         "--",
         ".",
     ])?;
-    ensure!(list.len() <= c::CONFIG, "too many paths in store");
+    ensure!(
+        list.len() <= c::CONFIG,
+        "staging path list for {:?} exceeds 1 MiB. Reduce the number or length of managed paths",
+        store.root
+    );
     let mut files = names(&list)?;
     files.sort_unstable();
     files.dedup();
@@ -354,9 +405,9 @@ pub fn stage_store(store: &Store) -> Result<()> {
             total += value.len();
             ensure!(
                 total <= 64 * c::CONFIG,
-                "store exceeds the staging size limit"
+                "store exceeds the staging limit of 64 MiB at {path:?}. Reduce the total size of the managed files"
             );
-            validate(&kind, value)?;
+            validate(&kind, value).with_context(|| format!("validate {path:?} for staging"))?;
             match kind {
                 Kind::Cipher => store::attest(store, &path, value, true)?,
                 Kind::Policy => protect_policy(store, &path, value)?,
@@ -409,7 +460,10 @@ fn verify_outgoing(store: &Store, upstream: &str, remote: &str) -> Result<()> {
     if commits.is_empty() {
         return Ok(());
     }
-    ensure!(commits.lines().count() <= 100, "too many outgoing commits");
+    ensure!(
+        commits.lines().count() <= 100,
+        "the push would introduce more than 100 commits. Check the upstream branch and the range of commits to synchronize"
+    );
     let signers = (!store::is_personal(store)).then(signers).transpose()?;
     for commit in commits.lines() {
         if !prefix.is_empty() {
@@ -425,7 +479,7 @@ fn verify_outgoing(store: &Store, upstream: &str, remote: &str) -> Result<()> {
             ])?;
             ensure!(
                 names(&data)?.iter().all(|path| path.starts_with(&prefix)),
-                "outgoing commit has changes outside the store"
+                "outgoing commit {commit} changes paths outside {prefix:?}. Check its paths with `git show --stat {commit}`"
             );
         }
         if let Some(signers) = &signers {
@@ -458,7 +512,7 @@ pub fn sync_store(store: &Store, message: &[String]) -> Result<()> {
                 &exclusions[1]
             ])?
             .is_empty(),
-            "working tree contains changes outside the store"
+            "working tree contains changes outside store path {prefix:?}. Run `git status` and reconcile those changes before syncing the store"
         );
     }
     stage_store(store)?;
@@ -473,7 +527,7 @@ pub fn sync_store(store: &Store, message: &[String]) -> Result<()> {
                 &exclusions[0],
                 &exclusions[1]
             ])?,
-            "Git index has changes outside the store"
+            "the Git index contains staged changes outside store path {prefix:?}. Check `git diff --cached --name-only` before syncing the store"
         );
     }
     if !git.status(&["diff", "--cached", "--quiet", "--", "."])? {
@@ -487,9 +541,14 @@ pub fn sync_store(store: &Store, message: &[String]) -> Result<()> {
         } else {
             vec!["-c", "gpg.format=ssh", "commit", "-S", "-m", &message]
         };
-        git.run(&args)?;
+        git.run(&args).context(if store::is_personal(store) {
+            "commit the staged store changes. Check Git's stderr and your Git author configuration"
+        } else {
+            "sign and commit the staged store changes. Check Git's stderr and the SSH key configured in user.signingKey"
+        })?;
     }
-    let branch = git.text(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let branch = git.text(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .context("find the branch to synchronize. Check `git status` and switch to the intended branch if HEAD is detached")?;
     let configured = git.optional(&["config", "--get", &format!("branch.{branch}.remote")])?;
     let remotes = git.text(&["remote"])?;
     let remote = match configured
@@ -501,7 +560,10 @@ pub fn sync_store(store: &Store, message: &[String]) -> Result<()> {
         _ if remotes.lines().any(|name| name == "origin") => "origin",
         _ => {
             let names = remotes.lines().collect::<Vec<_>>();
-            ensure!(names.len() == 1, "no unambiguous Git remote");
+            ensure!(
+                names.len() == 1,
+                "could not choose a remote for branch {branch:?}. Check `git remote -v` and configure the branch's upstream remote"
+            );
             names[0]
         }
     };
@@ -515,7 +577,7 @@ pub fn sync_store(store: &Store, message: &[String]) -> Result<()> {
     };
     ensure!(
         destination.starts_with("refs/heads/"),
-        "upstream must be a branch"
+        "upstream for branch {branch:?} must point to a remote branch under refs/heads/. Check the branch configuration with `git branch -vv`"
     );
     let upstream = if previous {
         "@{upstream}".into()
@@ -549,30 +611,37 @@ pub fn pre_receive(root: &Path, mode: &str, argument: &str) -> Result<()> {
                 path.is_absolute(),
                 "supply an absolute protected-paths file"
             );
-            for line in c::utf8(&crate::platform::read_trusted(path, c::CONFIG)?)?
+            for (number, line) in c::utf8(&crate::platform::read_trusted(path, c::CONFIG)?)?
                 .lines()
                 .map(str::trim)
+                .enumerate()
             {
                 if !line.is_empty() && !line.starts_with('#') {
-                    patterns.add(Glob::new(line)?);
+                    patterns.add(Glob::new(line).with_context(|| {
+                        format!(
+                            "invalid protected-path pattern in {path:?}, line {}",
+                            number + 1
+                        )
+                    })?);
                 }
             }
             String::new()
         }
-        _ => bail!("expected --store or --filters"),
+        _ => return Err(crate::help::invalid_arguments(&["security", "pre-receive"])),
     };
     let patterns = patterns.build()?;
     ensure!(
         mode != "--filters" || !patterns.is_empty(),
-        "protected-path list is empty"
+        "protected-path list {argument:?} has no patterns. Add one Git path glob per line"
     );
     let mut seen = std::collections::BTreeSet::new();
     let stdin = c::bounded(io::stdin().lock(), c::CONFIG)?;
-    for line in c::utf8(&stdin)?.lines() {
+    for (number, line) in c::utf8(&stdin)?.lines().enumerate() {
         let parts = line.split_whitespace().collect::<Vec<_>>();
         ensure!(
             parts.len() == 3 && valid_oid(parts[0]) && valid_oid(parts[1]),
-            "invalid receive-hook record"
+            "invalid pre-receive input on line {}. Git must pass OLD_OID NEW_OID REF on standard input",
+            number + 1
         );
         let (old, new) = (parts[0], parts[1]);
         if new.bytes().all(|b| b == b'0') {
@@ -590,7 +659,10 @@ pub fn pre_receive(root: &Path, mode: &str, argument: &str) -> Result<()> {
             if !seen.insert(commit.to_owned()) {
                 continue;
             }
-            ensure!(seen.len() <= 100, "too many incoming commits");
+            ensure!(
+                seen.len() <= 100,
+                "the push introduces more than 100 commits. Check the proposed branch history before retrying"
+            );
             verify_commit(&git, commit, &signers)?;
             if mode == "--store" {
                 tree(&git, commit, &prefix)?;
@@ -607,9 +679,10 @@ pub fn pre_receive(root: &Path, mode: &str, argument: &str) -> Result<()> {
                             && matches!(info[0], "100644" | "100755")
                             && info[1] == "blob"
                             && valid_oid(info[2]),
-                        "protected path is not a regular blob"
+                        "protected Git path {path:?} in commit {commit} must be a regular encrypted blob"
                     );
-                    crypto::validate_cipher(&git.run(&["cat-file", "blob", info[2]])?)?;
+                    crypto::validate_cipher(&git.run(&["cat-file", "blob", info[2]])?)
+                        .with_context(|| format!("validate protected Git path {path:?} in commit {commit}. Check the sec filter configuration for that path"))?;
                 }
             }
         }
@@ -623,10 +696,12 @@ fn recipient_path(root: &Path) -> PathBuf {
 
 fn configured_filter() -> Result<String> {
     if let Some(program) = c::var("SEC_GIT_FILTER_CMD") {
-        let program = program.to_str().context("invalid filter executable")?;
+        let program = program
+            .to_str()
+            .context("SEC_GIT_FILTER_CMD must be a UTF-8 executable path")?;
         ensure!(
             !program.contains(['\n', '\r', '\0']),
-            "invalid filter executable"
+            "SEC_GIT_FILTER_CMD must contain a single executable path without line breaks or NUL bytes"
         );
         return Ok(shell_quote(program));
     }
@@ -676,7 +751,7 @@ fn active(git: &Git<'_>) -> Result<bool> {
 fn tracking_line(pattern: &str) -> Result<String> {
     ensure!(
         !pattern.is_empty() && !pattern.chars().any(char::is_control),
-        "invalid attribute pattern"
+        "Git attribute pattern must be nonempty and contain no control characters. See `sec git track --help`"
     );
     Ok(format!(
         "{} filter=sec diff=sec -text",
@@ -704,7 +779,7 @@ fn guard(git: &Git<'_>) -> Result<()> {
     for name in filtered(git, true)? {
         if let Some(data) = c::optional(&git.root.join(&name), c::CIPHER)? {
             crypto::validate_cipher(&data).with_context(|| {
-                format!("working tree still contains protected plaintext: {name:?}")
+                format!("protected worktree file {name:?} is not valid ciphertext. Preserve local edits securely and restore verified ciphertext before changing filter settings")
             })?;
         }
     }
@@ -721,7 +796,7 @@ fn filter(mode: &str, root: &Path, recipients: &Path, name: &str, data: &[u8]) -
         if !encrypted {
             ensure!(
                 c::on("SEC_GIT_ALLOW_PLAINTEXT"),
-                "filtered Git blob is not encrypted"
+                "expected age ciphertext for this filtered Git path. Check the indexed blob and the sec filter configuration with `sec git status`"
             );
         } else if mode == "text" || c::on("SEC_GIT_SMUDGE_PLAINTEXT") {
             return Ok(crypto::decrypt_data(data, c::SECRET)?.to_vec());
@@ -772,19 +847,21 @@ fn filter(mode: &str, root: &Path, recipients: &Path, name: &str, data: &[u8]) -
 fn refresh(git: &Git<'_>, write_files: bool) -> Result<()> {
     ensure!(
         git.status(&["diff", "--cached", "--quiet", "--", ":(attr:filter=sec)"])?,
-        "filtered paths have staged changes"
+        "filtered paths have staged changes. Review `git diff --cached --name-only` and resolve those changes before refreshing or rekeying"
     );
     for name in filtered(git, false)? {
         let path = git.root.join(&name);
         let cipher = git.run(&["show", &format!(":{name}")])?;
-        crypto::validate_cipher(&cipher)?;
-        let plaintext = crypto::decrypt_data(&cipher, c::SECRET)?;
+        crypto::validate_cipher(&cipher)
+            .with_context(|| format!("validate indexed ciphertext for {name:?}"))?;
+        let plaintext = crypto::decrypt_data(&cipher, c::SECRET)
+            .with_context(|| format!("decrypt indexed ciphertext for {name:?}"))?;
         let current = c::optional(&path, c::CIPHER)?;
         ensure!(
             current
                 .as_deref()
                 .is_none_or(|current| current == cipher || current == plaintext.as_slice()),
-            "filtered path has local changes: {name:?}"
+            "filtered file {name:?} has local changes. Save or stage the intended changes before retrying"
         );
         if write_files {
             platform::create_dirs(path.parent().unwrap())?;
@@ -799,7 +876,7 @@ fn recipients(store: &Store, args: &[String]) -> Result<()> {
     let action = args
         .first()
         .map(String::as_str)
-        .context("expected a recipient command")?;
+        .ok_or_else(|| crate::help::invalid_arguments(&["git", "recipient"]))?;
     if action == "approve" && args.len() == 1 {
         store::require_policy(store, &path, "git", true)?;
     } else if matches!(action, "list" | "ls" | "l") && args.len() == 1 {
@@ -818,9 +895,13 @@ fn recipients(store: &Store, args: &[String]) -> Result<()> {
                 .map(str::to_owned)
                 .collect();
         }
-        ensure!(!keys.is_empty(), "no recipients supplied");
-        for key in keys {
-            let valid = store::recipient_lines(key.as_bytes())?;
+        ensure!(
+            !keys.is_empty(),
+            "no recipients supplied. Pass public recipients as arguments or pipe one per line to `sec git recipient {action}`"
+        );
+        for (index, key) in keys.into_iter().enumerate() {
+            let valid = store::recipient_lines(key.as_bytes())
+                .with_context(|| format!("validate supplied recipient {}", index + 1))?;
             ensure!(valid.len() == 1, "expected one recipient per line");
             let key = &valid[0];
             if matches!(action, "add" | "a") {
@@ -837,21 +918,31 @@ fn recipients(store: &Store, args: &[String]) -> Result<()> {
             }
         } else {
             let data = (old.join("\n") + "\n").into_bytes();
-            store::recipient_lines(&data)?;
+            store::recipient_lines(&data)
+                .with_context(|| format!("validate updated recipient policy {path:?}"))?;
             platform::atomic_replace(&path, before.as_deref(), &data)?;
         }
     } else {
-        bail!("invalid recipient command or arguments. Run sec git recipient --help");
+        return Err(crate::help::invalid_arguments(&[
+            "git",
+            "recipient",
+            action,
+        ]));
     }
     Ok(())
 }
 
 pub fn cli(args: &[String]) -> Result<i32> {
-    let (action, args) = args.split_first().context("specify a Git command")?;
+    let (action, args) = args
+        .split_first()
+        .ok_or_else(|| crate::help::invalid_arguments(&["git"]))?;
     let action = action.as_str();
     if matches!(action, "version" | "--version" | "-V") {
         println!("sec-git {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
+    }
+    if !crate::help::has_subcommand("git", action) {
+        return Err(crate::help::invalid_arguments(&["git"]));
     }
     let root = root_path()?;
     let git = Git::local(&root);
@@ -863,7 +954,7 @@ pub fn cli(args: &[String]) -> Result<i32> {
             let filter = configured_filter()?;
             ensure!(
                 !git.status(&["config", "--get", "filter.sec.process"])?,
-                "remove incompatible filter.sec.process first"
+                "filter.sec.process is incompatible with the sec clean and smudge filters. Use `git config --show-origin --get filter.sec.process` to locate and remove it before retrying"
             );
             if c::optional(&attrs, c::CONFIG)?
                 .is_some_and(|data| data.windows(10).any(|w| w == b"filter=sec"))
@@ -937,7 +1028,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
         ("track" | "t" | "untrack" | "u", [_, ..]) => {
             let adding = matches!(action, "track" | "t");
             if adding {
-                store::recipient_lines(&c::read(&policy, c::CONFIG)?)?;
+                store::recipient_lines(&c::read(&policy, c::CONFIG).context("load the recipient policy before tracking files. Use `sec git recipient add` to configure public recipients")?)
+                    .with_context(|| format!("parse recipient policy {policy:?}"))?;
             } else {
                 guard(&git)?;
             }
@@ -984,7 +1076,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
                     .env("SEC_GIT_FORCE", "1"),
                 None,
                 c::CONFIG,
-            )?;
+            )
+            .context("re-encrypt and stage the filtered paths with `git add --renormalize`")?;
         }
         ("refresh", []) => {
             ensure!(
@@ -994,20 +1087,35 @@ pub fn cli(args: &[String]) -> Result<i32> {
             refresh(&git, true)?;
         }
         ("clean" | "smudge", [] | [_]) => {
-            let input = c::bounded(io::stdin().lock(), c::CIPHER)?;
-            io::stdout().write_all(&filter(
-                action,
-                &root,
-                &policy,
-                args.first().map(String::as_str).unwrap_or(""),
-                &input,
-            )?)?;
+            let name = args.first().map(String::as_str).unwrap_or("");
+            let operation = || {
+                if name.is_empty() {
+                    format!("run Git {action} filter on standard input")
+                } else {
+                    format!("run Git {action} filter for {name:?}")
+                }
+            };
+            let input = c::bounded(io::stdin().lock(), c::CIPHER).with_context(operation)?;
+            let filtered = filter(action, &root, &policy, name, &input).with_context(operation)?;
+            io::stdout()
+                .write_all(&filtered)
+                .with_context(|| format!("write Git {action} filter output"))?;
         }
         ("textconv", [filename]) => {
             let input = c::read(Path::new(filename), c::CIPHER)?;
-            io::stdout().write_all(&filter("text", &root, &policy, "", &input)?)?;
+            let text = filter("text", &root, &policy, "", &input)
+                .with_context(|| format!("decrypt {filename:?} for Git textconv"))?;
+            io::stdout()
+                .write_all(&text)
+                .context("write Git textconv output")?;
         }
-        _ => bail!("invalid Git command or arguments. Run sec git --help"),
+        _ => {
+            return Err(crate::help::invalid_arguments(&[
+                "git",
+                action,
+                args.first().map_or("", String::as_str),
+            ]));
+        }
     }
     Ok(0)
 }

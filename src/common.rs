@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use wait_timeout::ChildExt;
@@ -30,16 +30,17 @@ pub fn on(name: &str) -> bool {
 }
 
 pub fn home() -> Result<PathBuf> {
-    var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("home directory is unavailable"))
+    let setting = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    var(setting).map(PathBuf::from).with_context(|| {
+        format!("home directory is unavailable. Set {setting} to your home directory")
+    })
 }
 
 pub fn base(unix: &str, fallback: &str, windows: &str) -> Result<PathBuf> {
     if cfg!(windows) {
-        return Ok(PathBuf::from(
-            var(windows).ok_or_else(|| anyhow!("{windows} is unset"))?,
-        ));
+        return Ok(PathBuf::from(var(windows).with_context(|| {
+            format!("{windows} is unset. Check the environment of the account running sec")
+        })?));
     }
     if let Some(path) = var(unix) {
         return Ok(PathBuf::from(path));
@@ -49,7 +50,8 @@ pub fn base(unix: &str, fallback: &str, windows: &str) -> Result<PathBuf> {
 
 pub fn absolute_path(path: &Path) -> Result<PathBuf> {
     use std::path::Component;
-    let path = std::path::absolute(path)?;
+    let path =
+        std::path::absolute(path).with_context(|| format!("resolve absolute path for {path:?}"))?;
     let mut result = PathBuf::new();
     for part in path.components() {
         match part {
@@ -66,7 +68,7 @@ pub fn absolute_path(path: &Path) -> Result<PathBuf> {
 pub fn path_string(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("path is not valid UTF-8"))
+        .with_context(|| format!("path {path:?} is not valid UTF-8. Use a UTF-8 path"))
 }
 
 pub fn managed(value: &str) -> Result<&str> {
@@ -74,7 +76,7 @@ pub fn managed(value: &str) -> Result<&str> {
         ensure!(
             !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")
                 && !part.contains(['\\', ':']) && !part.chars().any(|c| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
-            "invalid managed path {value:?}",
+            "invalid managed path {value:?}. Use a relative path with / separators and omit empty, ., .., and .git components, colons, backslashes, and control characters",
         );
         if cfg!(windows) {
             let reserved = part
@@ -92,7 +94,7 @@ pub fn managed(value: &str) -> Result<&str> {
                     && !(reserved.len() == 4
                         && (reserved.starts_with("LPT") || reserved.starts_with("COM"))
                         && reserved.as_bytes()[3].is_ascii_digit()),
-                "unsupported Windows path {value:?}",
+                "unsupported Windows path {value:?}. Check for reserved device names, forbidden characters, or trailing dots or spaces",
             );
         }
     }
@@ -102,17 +104,23 @@ pub fn managed(value: &str) -> Result<&str> {
 pub fn bounded(reader: impl Read, maximum: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     reader.take(maximum as u64 + 1).read_to_end(&mut data)?;
-    ensure!(data.len() <= maximum, "input exceeds the size limit");
+    ensure!(
+        data.len() <= maximum,
+        "input exceeds the limit of {maximum} bytes"
+    );
     Ok(data)
 }
 
 pub fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    bounded(platform::open_read(path)?, maximum).with_context(|| format!("read {path:?}"))
+    let file = platform::open_read(path).with_context(|| format!("open file {path:?}"))?;
+    bounded(file, maximum).with_context(|| format!("read file {path:?}"))
 }
 
 pub fn optional(path: &Path, maximum: usize) -> Result<Option<Vec<u8>>> {
     match platform::open_read(path) {
-        Ok(file) => Ok(Some(bounded(file, maximum)?)),
+        Ok(file) => Ok(Some(
+            bounded(file, maximum).with_context(|| format!("read file {path:?}"))?,
+        )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("open {path:?}")),
     }
@@ -167,19 +175,27 @@ pub fn record<T: DeserializeOwned>(kind: &str, key: &impl Serialize) -> Result<O
     let _parent = match platform::private_dir(record_parent(&path)) {
         Ok(parent) => parent,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("check registry directory {:?}", record_parent(&path)));
+        }
     };
     match platform::open_identity(&path) {
-        Ok(file) => Ok(Some(serde_json::from_slice(&bounded(file, CONFIG)?)?)),
+        Ok(file) => {
+            let data =
+                bounded(file, CONFIG).with_context(|| format!("read {kind} record {path:?}"))?;
+            let record = serde_json::from_slice(&data).with_context(|| format!("parse {kind} record {path:?}. Check for corruption or restore it from a trusted backup"))?;
+            Ok(Some(record))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).with_context(|| format!("open {kind} record {path:?}")),
     }
 }
 
 pub fn write_record(kind: &str, key: &impl Serialize, value: &impl Serialize) -> Result<()> {
     let path = record_path(kind, key)?;
     platform::create_dirs(record_parent(&path))?;
-    let _parent = platform::private_dir(record_parent(&path))?;
+    let _parent = platform::require_private_dir(record_parent(&path))?;
     let previous = optional(&path, CONFIG)?;
     let mut bytes = canonical(value)?;
     bytes.push(b'\n');
@@ -189,10 +205,14 @@ pub fn write_record(kind: &str, key: &impl Serialize, value: &impl Serialize) ->
 pub fn terminal() -> Result<(BufReader<File>, File)> {
     let path = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
     let output = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
-    let input = File::open(path).context("interactive confirmation requires a terminal")?;
+    let input = File::open(path)
+        .context("this operation requires interactive confirmation. Run it from a terminal")?;
     Ok((
         BufReader::new(input),
-        OpenOptions::new().write(true).open(output)?,
+        OpenOptions::new()
+            .write(true)
+            .open(output)
+            .context("open terminal for interactive prompts")?,
     ))
 }
 
@@ -208,7 +228,7 @@ pub fn confirm(title: &str, lines: impl IntoIterator<Item = String>) -> Result<(
     input.read_line(&mut answer)?;
     ensure!(
         matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
-        "approval declined"
+        "approval declined. Review the displayed details before running the approval again"
     );
     Ok(())
 }
@@ -217,16 +237,17 @@ pub fn workspace(configured: Option<OsString>) -> Result<tempfile::TempDir> {
     let dir = configured.map(PathBuf::from).unwrap_or_else(env::temp_dir);
     #[cfg(target_os = "macos")]
     let dir = if dir == Path::new("/tmp") || dir.starts_with("/var") {
-        fs::canonicalize(dir)?
+        fs::canonicalize(&dir).with_context(|| format!("resolve temporary directory {dir:?}"))?
     } else {
         dir
     };
-    let temp = tempfile::Builder::new().prefix("sec-").tempdir_in(dir)?;
-    platform::private_dir(temp.path())?;
+    let temp = tempfile::Builder::new().prefix("sec-").tempdir_in(&dir)
+        .with_context(|| format!("create private workspace in {dir:?}. Check that the temporary directory exists and is writable"))?;
+    platform::require_private_dir(temp.path())?;
     Ok(temp)
 }
 
-pub fn edit(_path: &Path, input: &[u8], editor_setting: &str, secret: bool) -> Result<Vec<u8>> {
+pub fn edit(path: &Path, input: &[u8], editor_setting: &str, secret: bool) -> Result<Vec<u8>> {
     let temp = workspace(var("XDG_RUNTIME_DIR"))?;
     let directory = std::path::absolute(temp.path())?;
     let file = directory.join("entry");
@@ -241,14 +262,14 @@ pub fn edit(_path: &Path, input: &[u8], editor_setting: &str, secret: bool) -> R
     let mut command = if let Some(executable) = preferred {
         Command::new(executable)
     } else if secret {
-        let mut vi = Command::new(which::which("vi").context("vi is unavailable. Set EDITOR")?);
+        let mut vi = Command::new(which::which("vi").with_context(|| format!("vi is unavailable. Install vi or set {editor_setting} or EDITOR to a trusted editor executable"))?);
         // Keep default vi configuration and recovery files inside the private workspace.
         let recovery_dir = path_string(&directory)?;
         ensure!(
             !recovery_dir
                 .chars()
                 .any(|ch| ch == '|' || (ch.is_control() && ch != '\t')),
-            "this temporary directory path cannot be passed to vi. Set EDITOR"
+            "vi cannot use temporary directory {directory:?}. Set XDG_RUNTIME_DIR to a private path without unsupported characters, or set {editor_setting} to a trusted editor executable"
         );
         let recovery_dir = recovery_dir
             .replace('\\', "\\\\")
@@ -278,16 +299,16 @@ pub fn edit(_path: &Path, input: &[u8], editor_setting: &str, secret: bool) -> R
     let status = command
         .arg(&file)
         .status()
-        .with_context(|| format!("start editor {:?}", command.get_program()))?;
+        .with_context(|| format!("start editor {:?} for {path:?}. Check that {editor_setting} selects an executable available on PATH or by absolute path", command.get_program()))?;
     ensure!(
         status.success(),
-        "editor {:?} exited with {status}",
+        "editor {:?} exited with {status} while editing {path:?}. Check the editor's diagnostics",
         command.get_program()
     );
-    bounded(
-        platform::open_identity(&file)?,
-        if secret { SECRET } else { CONFIG },
-    )
+    let edited = platform::open_identity(&file)
+        .with_context(|| format!("open the editor's temporary file for {path:?}. Check that the editor leaves a private regular file"))?;
+    bounded(edited, if secret { SECRET } else { CONFIG })
+        .with_context(|| format!("read the editor's result for {path:?}"))
 }
 
 pub struct Captured {
@@ -319,7 +340,7 @@ pub fn capture(
         })
         .stdout(Stdio::piped())
         .spawn()
-        .with_context(|| format!("start {description}"))?;
+        .with_context(|| format!("start {description}. Check that the executable is available on PATH or at its configured path"))?;
     let deadline = timeout.map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let stdout = process.stdout.take().unwrap();
     let (send_output, output) = mpsc::sync_channel(1);
@@ -341,11 +362,10 @@ pub fn capture(
         unsafe { libc::getpgid(pid) == pid }.then_some(pid)
     };
     let status = match deadline {
-        Some(deadline) => {
-            process.wait_timeout(deadline.saturating_duration_since(Instant::now()))?
-        }
-        None => Some(process.wait()?),
-    };
+        Some(deadline) => process.wait_timeout(deadline.saturating_duration_since(Instant::now())),
+        None => process.wait().map(Some),
+    }
+    .with_context(|| format!("wait for {description}"))?;
     let Some(status) = status else {
         #[cfg(unix)]
         if let Some(group) = group {
@@ -353,22 +373,27 @@ pub fn capture(
         }
         let _ = process.kill();
         let _ = process.wait();
-        bail!("{description} timed out");
+        bail!(
+            "{description} timed out after {} seconds. Check whether the program is waiting for input or a remote service",
+            timeout.unwrap_or_default()
+        );
     };
     if let Some(writer) = writer {
-        let written = receive(writer, deadline).context("helper input did not close")?;
+        let written = receive(writer, deadline)
+            .with_context(|| format!("wait for standard input to close for {description}"))?;
         if status.success() {
-            written?;
+            written.with_context(|| format!("send input to {description}"))?;
         }
     }
     let out = match receive(output, deadline) {
-        Ok(data) => data?,
+        Ok(data) => data.with_context(|| format!("read output from {description}"))?,
         Err(error) => {
             #[cfg(unix)]
             if let Some(group) = group {
                 unsafe { libc::kill(-group, libc::SIGKILL) };
             }
-            return Err(error).context("helper output did not close");
+            return Err(error)
+                .with_context(|| format!("wait for standard output to close for {description}"));
         }
     };
     Ok(Captured { status, out })
@@ -378,7 +403,7 @@ pub fn run(command: &mut Command, input: Option<Vec<u8>>, limit: usize) -> Resul
     let result = capture(command, input, limit, Some(60))?;
     ensure!(
         result.status.success(),
-        "{:?} exited with {}",
+        "{:?} exited with {}. Check its stderr for details",
         command.get_program(),
         result.status
     );
@@ -387,10 +412,12 @@ pub fn run(command: &mut Command, input: Option<Vec<u8>>, limit: usize) -> Resul
 
 pub fn lines(tree: &Path) -> Result<Vec<(String, PathBuf)>> {
     fn walk(base: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
-        for item in fs::read_dir(dir)? {
-            let item = item?;
+        for item in fs::read_dir(dir).with_context(|| format!("list directory {dir:?}"))? {
+            let item = item.with_context(|| format!("read directory entry in {dir:?}"))?;
             let path = item.path();
-            let kind = item.file_type()?;
+            let kind = item
+                .file_type()
+                .with_context(|| format!("inspect managed path {path:?}"))?;
             let name = path
                 .strip_prefix(base)?
                 .components()
@@ -398,17 +425,24 @@ pub fn lines(tree: &Path) -> Result<Vec<(String, PathBuf)>> {
                 .collect::<Vec<_>>()
                 .join("/");
             managed(&name)?;
-            ensure!(!kind.is_symlink(), "symlink in managed directory: {name:?}");
+            ensure!(
+                !kind.is_symlink(),
+                "managed path {path:?} is a symlink. Use real files and directories in {base:?}"
+            );
             if kind.is_dir() {
                 walk(base, &path, files)?;
             } else {
-                ensure!(kind.is_file(), "non-regular managed file: {name:?}");
+                ensure!(
+                    kind.is_file(),
+                    "managed path {path:?} must be a regular file"
+                );
                 files.push((name, path));
             }
         }
         Ok(())
     }
-    let metadata = fs::symlink_metadata(tree)?;
+    let metadata =
+        fs::symlink_metadata(tree).with_context(|| format!("inspect directory {tree:?}"))?;
     ensure!(
         metadata.is_dir() && !metadata.file_type().is_symlink(),
         "expected a real directory {tree:?}"

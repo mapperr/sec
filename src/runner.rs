@@ -97,7 +97,7 @@ impl Runner {
         let (alias, name) = store::reference(reference)?;
         ensure!(
             !mutable || alias.is_none(),
-            "aliased manifests are read-only"
+            "aliased manifests are read-only here. Open the owning store and edit its manifest locally"
         );
         c::managed(name)?;
         let source = self.resolve(alias)?;
@@ -112,9 +112,14 @@ impl Runner {
         primary: Option<(&Store, Option<&str>)>,
     ) -> Result<Injection> {
         if mode == "set" {
-            let (name, value) = value.split_once('=').context("set expects NAME=VALUE")?;
+            let (name, value) = value
+                .split_once('=')
+                .context("set expects NAME=VALUE. Check the assignment syntax")?;
             variable(name)?;
-            ensure!(!value.contains('\0'), "NUL in literal");
+            ensure!(
+                !value.contains('\0'),
+                "literal value for {name:?} contains a NUL byte. Environment variables cannot contain NUL bytes"
+            );
             return Ok(Injection {
                 mode: mode.into(),
                 name: name.into(),
@@ -131,7 +136,9 @@ impl Runner {
         } else if mode == "file" {
             (None, value)
         } else {
-            bail!("var expects NAME=ENTRY");
+            bail!(
+                "var expects NAME=ENTRY. Use `--var NAME=ENTRY` on the command line or `var NAME=ENTRY` in a manifest"
+            );
         };
         let (alias, name_value) = store::reference(value)?;
         let value = store::entry(name_value)?.to_owned();
@@ -164,7 +171,7 @@ impl Runner {
         };
         ensure!(
             !primary.is_some_and(|(primary, _)| primary.remote) || !store::is_personal(&source),
-            "compose a personal manifest explicitly at the call site"
+            "remote manifests cannot load entries from the personal store. Add a personal manifest explicitly when invoking `sec run`"
         );
         Ok(Injection {
             mode: mode.into(),
@@ -180,23 +187,36 @@ impl Runner {
         reference: &str,
         optional: bool,
     ) -> Result<(PathBuf, Option<Vec<Injection>>)> {
-        let (source, alias, path) = self.path(reference, false)?;
+        let (source, alias, path) = self
+            .path(reference, false)
+            .with_context(|| format!("resolve manifest {reference:?}"))?;
         let Some(data) = c::optional(&path, c::CONFIG)? else {
-            ensure!(optional, "manifest {reference:?} does not exist");
+            ensure!(
+                optional,
+                "manifest {reference:?} is missing at {path:?}. Check the reference and selected store, or list local manifests with `sec run manifest ls`"
+            );
             if c::var("SEC_RUN_DEBUG").is_some() {
                 eprintln!("sec run: skipping absent optional manifest {reference:?}");
             }
             return Ok((path, None));
         };
         let mut commands = Vec::new();
-        for (number, line) in c::utf8(&data)?.lines().enumerate() {
+        let manifest = c::utf8(&data).with_context(|| format!("read manifest {path:?}"))?;
+        for (number, line) in manifest.lines().enumerate() {
             let line = line.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            let location = || {
+                format!(
+                    "invalid directive in manifest {path:?}, line {}",
+                    number + 1
+                )
+            };
             let (mode, value) = line
                 .split_once(char::is_whitespace)
-                .with_context(|| format!("invalid directive at {reference:?}:{}", number + 1))?;
+                .context("expected a directive followed by its argument")
+                .with_context(location)?;
             let mode = match mode {
                 "-e" => "env",
                 "-v" => "var",
@@ -205,8 +225,8 @@ impl Runner {
             };
             ensure!(
                 matches!(mode, "env" | "var" | "file" | "set"),
-                "invalid directive at {reference:?}:{}",
-                number + 1
+                "{}. Use env, var, file, or set. See `sec run --help` for syntax",
+                location()
             );
             let value = if mode == "set" {
                 value.trim_start()
@@ -214,12 +234,19 @@ impl Runner {
                 let value = value.trim();
                 ensure!(
                     !value.chars().any(char::is_whitespace),
-                    "whitespace in manifest reference"
+                    "{}. Remove whitespace from the entry reference",
+                    location()
                 );
                 value
             };
-            commands.push(self.instruction(mode, value, Some((&source, alias)))?);
-            ensure!(commands.len() <= 128, "manifest exceeds 128 directives");
+            commands.push(
+                self.instruction(mode, value, Some((&source, alias)))
+                    .with_context(location)?,
+            );
+            ensure!(
+                commands.len() <= 128,
+                "manifest {path:?} exceeds 128 directives. Reduce the number of injections"
+            );
         }
         Ok((path, Some(commands)))
     }
@@ -260,7 +287,7 @@ fn variable(name: &str) -> Result<()> {
             .first()
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
-        "invalid environment variable: {name:?}",
+        "invalid environment variable name. Start with an ASCII letter or underscore and use only ASCII letters, digits, and underscores",
     );
     let normalized = if cfg!(windows) {
         name.to_ascii_uppercase()
@@ -272,7 +299,7 @@ fn variable(name: &str) -> Result<()> {
             && !["SEC_", "LD_", "DYLD_", "GIT_CONFIG_", "XDG_"]
                 .iter()
                 .any(|prefix| normalized.starts_with(prefix)),
-        "reserved environment variable: {name:?}",
+        "environment variable {name:?} is reserved. Use an application-specific variable name",
     );
     Ok(())
 }
@@ -281,19 +308,21 @@ fn pinned(path: &Path) -> Result<Option<File>> {
     let Some(hash) = c::var("SEC_RUN_EXEC_SHA256") else {
         return Ok(None);
     };
-    let hash = hash.to_str().context("invalid SHA-256 pin")?;
+    let hash = hash
+        .to_str()
+        .context("SEC_RUN_EXEC_SHA256 must contain 64 lowercase hexadecimal characters")?;
     ensure!(
         hash.len() == 64
             && hash
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
-        "invalid SHA-256 executable pin"
+        "SEC_RUN_EXEC_SHA256 must contain 64 lowercase hexadecimal characters"
     );
     let file = platform::open_trusted(path)?;
     let digest = c::sha(c::bounded(file.try_clone()?, 64 * c::CONFIG)?);
     ensure!(
         digest == hash,
-        "executable differs from trusted SHA-256 pin"
+        "executable {path:?} differs from the SHA-256 pin in SEC_RUN_EXEC_SHA256. Verify the executable against its trusted distribution before updating the pin"
     );
     Ok(Some(file))
 }
@@ -301,7 +330,7 @@ fn pinned(path: &Path) -> Result<Option<File>> {
 fn manage(runner: &mut Runner, options: &[String]) -> Result<()> {
     let (action, args) = options
         .split_first()
-        .context("specify a manifest command")?;
+        .ok_or_else(|| crate::help::invalid_arguments(&["run", "manifest"]))?;
     let action = action.as_str();
     match action {
         "ls" | "l" if args.is_empty() => {
@@ -323,7 +352,7 @@ fn manage(runner: &mut Runner, options: &[String]) -> Result<()> {
             let editing = matches!(action, "edit" | "e");
             ensure!(
                 !editing || args.len() == 1,
-                "edit requires exactly one manifest"
+                "manifest edit requires exactly one reference. Run `sec run manifest edit --help` for usage"
             );
             for name in args {
                 let (_, _, path) = runner.path(name, true)?;
@@ -342,7 +371,7 @@ fn manage(runner: &mut Runner, options: &[String]) -> Result<()> {
                 }
             }
         }
-        _ => bail!("invalid manifest command or arguments. Run sec run manifest --help"),
+        _ => return Err(crate::help::invalid_arguments(&["run", "manifest", action])),
     }
     Ok(())
 }
@@ -350,24 +379,24 @@ fn manage(runner: &mut Runner, options: &[String]) -> Result<()> {
 type Values = indexmap::IndexMap<String, Zeroizing<Vec<u8>>>;
 
 fn dotenv(data: &[u8]) -> Result<Values> {
-    ensure!(
-        !data.contains(&0) && !data.contains(&b'\r'),
-        "invalid bytes in environment entry"
-    );
     let mut values = Values::new();
-    for line in data.split(|c| *c == b'\n') {
+    for (number, line) in data.split(|c| *c == b'\n').enumerate() {
+        let location = || format!("invalid environment assignment on line {}", number + 1);
+        ensure!(
+            !line.contains(&0) && !line.contains(&b'\r'),
+            "{}. Save as LF-delimited text without NUL or carriage return bytes",
+            location()
+        );
         if line.iter().all(u8::is_ascii_whitespace) || line.first() == Some(&b'#') {
             continue;
         }
         let equal = line
             .iter()
             .position(|&byte| byte == b'=')
-            .context("expected NAME=VALUE")?;
-        let name = c::utf8(&line[..equal])?;
-        ensure!(
-            variable(name).is_ok(),
-            "invalid or reserved variable name in environment entry"
-        );
+            .context("expected NAME=VALUE")
+            .with_context(location)?;
+        let name = c::utf8(&line[..equal]).with_context(location)?;
+        variable(name).with_context(location)?;
         values.insert(name.into(), Zeroizing::new(line[equal + 1..].to_vec()));
     }
     Ok(values)
@@ -395,7 +424,7 @@ fn prepare(plan: &[Injection], runtime: Option<&Path>) -> Result<Values> {
         if item.mode != "env" {
             ensure!(
                 names.insert(normalized(&item.name)),
-                "duplicate injection variable: {:?}",
+                "duplicate injection variable {:?}. Choose a distinct variable for each injection",
                 item.name
             );
         }
@@ -405,7 +434,8 @@ fn prepare(plan: &[Injection], runtime: Option<&Path>) -> Result<Values> {
                 !paths.iter().any(|old: &String| old == &target
                     || old.starts_with(&(target.clone() + "/"))
                     || target.starts_with(&(old.clone() + "/"))),
-                "conflicting file destinations"
+                "file destination {:?} conflicts with an earlier injection. Check for duplicate or nested file paths",
+                destination(item)
             );
             paths.insert(target);
         }
@@ -436,15 +466,22 @@ fn prepare(plan: &[Injection], runtime: Option<&Path>) -> Result<Values> {
         total += data.len();
         ensure!(
             total <= 64 * c::CONFIG,
-            "injection plan exceeds the total size limit"
+            "injection plan exceeds the total size limit of 64 MiB. Reduce the number or size of the entries"
         );
         match item.mode.as_str() {
             "env" => {
-                let decoded = dotenv(&data)?;
+                let decoded = dotenv(&data).with_context(|| {
+                    format!(
+                        "import environment entry {:?} from store {:?}",
+                        item.value,
+                        item.store.as_ref().unwrap().root
+                    )
+                })?;
                 for (name, value) in decoded {
                     ensure!(
                         !names.contains(&normalized(&name)),
-                        "conflicting variable {name:?}"
+                        "variable {name:?} from environment entry {:?} is already assigned by an explicit injection. Rename one of the assignments",
+                        item.value
                     );
                     if cfg!(windows) {
                         values.retain(|key, _| !key.eq_ignore_ascii_case(&name));
@@ -453,7 +490,12 @@ fn prepare(plan: &[Injection], runtime: Option<&Path>) -> Result<Values> {
                 }
             }
             "var" => {
-                ensure!(!data.contains(&0), "NUL in environment variable");
+                ensure!(
+                    !data.contains(&0),
+                    "entry {:?} contains a NUL byte and cannot be assigned to {:?}. Use `--file` for binary data",
+                    item.value,
+                    item.name
+                );
                 values.insert(item.name.clone(), data);
             }
             "file" => {
@@ -480,16 +522,16 @@ fn workspace() -> Result<(tempfile::TempDir, File)> {
         None if cfg!(windows) => {
             c::base("XDG_RUNTIME_DIR", "", "LOCALAPPDATA")?.join("sec/runtime")
         }
-        None if cfg!(target_os = "macos") => env::temp_dir().canonicalize()?,
-        None => bail!("set SEC_RUN_TMPDIR or XDG_RUNTIME_DIR to a private directory"),
+        None if cfg!(target_os = "macos") => env::temp_dir().canonicalize().context("resolve the system temporary directory. Set SEC_RUN_TMPDIR to an existing private directory to override it")?,
+        None => bail!("no runtime directory configured. Set SEC_RUN_TMPDIR or XDG_RUNTIME_DIR to an existing directory owned by your account with mode 0700"),
     };
     if cfg!(windows) {
         platform::create_dirs(&base)?;
     }
-    platform::private_dir(&base)?;
+    platform::require_private_dir(&base).context("check the sec run workspace base. Set SEC_RUN_TMPDIR to an existing private directory if needed")?;
     let folder = base.join("sec-run-workspaces");
     platform::create_dirs(&folder)?;
-    platform::private_dir(&folder)?;
+    platform::require_private_dir(&folder)?;
     let lock_path = folder.join(".lock");
     if c::optional(&lock_path, c::CONFIG)?.is_none() {
         let _ = c::write_new(&lock_path, b"");
@@ -514,8 +556,11 @@ fn workspace() -> Result<(tempfile::TempDir, File)> {
             fs::remove_dir_all(path)?;
         }
     }
-    let temp = tempfile::Builder::new().prefix("run.").tempdir_in(folder)?;
-    platform::private_dir(temp.path())?;
+    let temp = tempfile::Builder::new()
+        .prefix("run.")
+        .tempdir_in(&folder)
+        .with_context(|| format!("create a private execution workspace in {folder:?}"))?;
+    platform::require_private_dir(temp.path())?;
     let lease = temp.path().join(".lease");
     c::write_new(&lease, b"")?;
     let lease = OpenOptions::new().read(true).write(true).open(lease)?;
@@ -549,7 +594,7 @@ pub fn cli(args: &[String]) -> Result<i32> {
     });
     ensure!(
         split.is_none() || !command.is_empty(),
-        "missing command after --"
+        "missing command after --. Provide an executable and its arguments after --, or omit -- to preview the injection plan"
     );
     let mut runner = Runner::new()?;
     if options
@@ -566,15 +611,17 @@ pub fn cli(args: &[String]) -> Result<i32> {
     let mut output = None;
     let mut plan = Vec::new();
     let mut manifest_refs = Vec::new();
-    let mut options = options.iter().map(String::as_str);
-    while let Some(option) = options.next() {
+    let mut options = options.iter().map(String::as_str).enumerate();
+    while let Some((index, option)) = options.next() {
         let mode = match option {
             "--print" | "--env-only" => {
                 ensure!(output.replace(option).is_none(), "use only one output mode");
                 continue;
             }
             "-m" | "--manifest" | "-M" | "--optional-manifest" => {
-                let name = options.next().context("missing manifest reference")?;
+                let (_, name) = options.next().with_context(|| {
+                    format!("{option} requires a manifest reference. See `sec run --help`")
+                })?;
                 let (path, found) =
                     runner.manifest(name, matches!(option, "-M" | "--optional-manifest"))?;
                 manifest_refs.push((name, path, found.is_some()));
@@ -585,14 +632,23 @@ pub fn cli(args: &[String]) -> Result<i32> {
             "-v" | "--var" => "var",
             "-s" | "--set" => "set",
             "-f" | "--file" => "file",
-            _ => bail!("invalid injection flag {option:?}. Run sec run --help"),
+            _ => bail!(
+                "unexpected argument {} to `sec run`. Check the injection options and put the command after --. See `sec run --help`",
+                index + 1
+            ),
         };
-        let value = options.next().context("missing injection argument")?;
-        plan.push(runner.instruction(mode, value, None)?);
+        let (_, value) = options
+            .next()
+            .with_context(|| format!("{option} requires an argument. See `sec run --help`"))?;
+        plan.push(
+            runner
+                .instruction(mode, value, None)
+                .with_context(|| format!("invalid argument to {option}"))?,
+        );
     }
     ensure!(
         !manifest_refs.is_empty() || !plan.is_empty(),
-        "specify at least one injection or manifest"
+        "specify at least one injection or manifest. Use `-m REF` to load a manifest or see `sec run --help` for individual entries"
     );
     ensure!(plan.len() <= 128, "injection plan exceeds 128 directives");
     if output.is_none() && command.is_empty() {
@@ -652,8 +708,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
     }
     let first = &command[0];
     let target = which::which(first)
-        .with_context(|| format!("command {first:?} is unavailable"))?
-        .canonicalize()?;
+        .with_context(|| format!("sec run could not find executable {first:?}. Install it, add it to PATH, or supply an executable path after --"))?
+        .canonicalize().with_context(|| format!("resolve executable {first:?}"))?;
     let program = c::path_string(&target)?;
     pinned(&target)?;
     let (workspace, lease) = workspace()?;
@@ -669,9 +725,11 @@ pub fn cli(args: &[String]) -> Result<i32> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::arg0(&mut child, &command[0]);
     for (name, value) in env {
-        child.env(name, environment(&value)?);
+        let value = environment(&value).with_context(|| format!("environment variable {name:?} requires a UTF-8 value on Windows. Use `--file` for binary data"))?;
+        child.env(name, value);
     }
-    let result = supervisor::spawn(&mut child, &lease, executable.as_ref());
+    let result = supervisor::spawn(&mut child, &lease, executable.as_ref())
+        .with_context(|| format!("execute {target:?} with the prepared sec run workspace"));
     drop(lease);
     drop(workspace);
     result

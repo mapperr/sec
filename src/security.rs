@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::{git, store::Store};
 
@@ -13,7 +13,12 @@ pub fn cli(args: &[String]) -> Result<i32> {
         [action, root, mode, argument] if action == "pre-receive" => {
             git::pre_receive(Path::new(root), mode, argument)?;
         }
-        _ => bail!("invalid security command or arguments. Run sec security --help"),
+        _ => {
+            return Err(crate::help::invalid_arguments(&[
+                "security",
+                args.first().map_or("", String::as_str),
+            ]));
+        }
     }
     Ok(0)
 }

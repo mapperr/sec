@@ -6,6 +6,7 @@ use std::{
     path::{Component, Path},
 };
 
+use anyhow::Context;
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, FlockOperation, Mode, OFlags},
@@ -36,7 +37,7 @@ fn open_directory(path: &Path) -> io::Result<OwnedFd> {
                     || (info.st_mode & 0o022 != 0 && info.st_mode & 0o1000 == 0)
                 {
                     return Err(rejected(
-                        "untrusted ownership or permissions on parent directory",
+                        "a parent directory must be owned by the current user or root. Shared writable parent directories require the sticky bit",
                     ));
                 }
             }
@@ -65,7 +66,9 @@ fn parent_and_name(path: &Path) -> io::Result<(OwnedFd, &OsStr)> {
 
 fn require_single_link(metadata: &Metadata) -> io::Result<()> {
     if metadata.nlink() != 1 {
-        return Err(rejected("refusing a multiply linked file"));
+        return Err(rejected(
+            "file has multiple hard links. Use a regular file with a single link",
+        ));
     }
     Ok(())
 }
@@ -84,7 +87,7 @@ pub fn open_identity(path: &Path) -> io::Result<File> {
     let info = file.metadata()?;
     if info.uid() != rustix::process::geteuid().as_raw() || info.mode() & 0o077 != 0 {
         return Err(rejected(
-            "identity must be private and owned by the current user",
+            "file must be owned by the current user with no group or other permissions. Check the owner and set owner-only permissions such as mode 0600",
         ));
     }
     Ok(file)
@@ -127,24 +130,34 @@ pub fn transform_in_place(
     path: &Path,
     transform: impl FnOnce(&mut File, &mut File) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let (parent, name) = parent_and_name(path)?;
-    fs::flock(&parent, FlockOperation::LockExclusive)?;
-    let mut input = File::from(fs::openat(&parent, name, READ, Mode::empty())?);
+    let (parent, name) = parent_and_name(path)
+        .context("open the parent directory. Check that the path uses real directories with trusted ownership and permissions")?;
+    fs::flock(&parent, FlockOperation::LockExclusive).context("lock the parent directory")?;
+    let mut input = File::from(fs::openat(&parent, name, READ, Mode::empty())
+        .context("open the input file. Check that it exists, is readable, and is a regular file without symlinks")?);
     let before = input.metadata()?;
     if !before.is_file() {
         return Err(rejected("expected a regular file").into());
     }
     require_single_link(&before)?;
-    let mut output = Temporary::create(&parent)?;
+    let mut output =
+        Temporary::create(&parent).context("create a private temporary file beside the input")?;
     transform(&mut input, &mut output.file)?;
-    output.file.sync_all()?;
-    let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    output
+        .file
+        .sync_all()
+        .context("sync the temporary file. Check free space and filesystem health")?;
+    let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .context("recheck the input before replacing it")?;
     if !same_file(&before, &current) {
-        return Err(rejected("input changed during processing").into());
+        anyhow::bail!("input changed during processing. Review the current file before retrying");
     }
-    fs::renameat(&parent, output.name.as_str(), &parent, name)?;
+    fs::renameat(&parent, output.name.as_str(), &parent, name)
+        .context("replace the input with the processed file")?;
     #[cfg(target_os = "linux")]
-    fs::fsync(&parent)?;
+    fs::fsync(&parent).context(
+        "file was replaced but the directory could not be synced. Check the file before retrying",
+    )?;
     Ok(())
 }
 
@@ -153,7 +166,7 @@ pub fn private_dir(path: &Path) -> io::Result<File> {
     let metadata = file.metadata()?;
     if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(rejected(
-            "directory must be private and owned by the current user",
+            "directory must be owned by the current user with no group or other permissions. Check the owner and mode 0700",
         ));
     }
     Ok(file)
@@ -182,7 +195,9 @@ pub fn create_dirs(path: &Path) -> io::Result<()> {
                 if (info.st_uid != 0 && info.st_uid != owner)
                     || (info.st_mode & 0o022 != 0 && info.st_mode & 0o1000 == 0)
                 {
-                    return Err(rejected("untrusted directory ownership or permissions"));
+                    return Err(rejected(
+                        "managed directories must be owned by the current user or root. Shared writable directories require the sticky bit",
+                    ));
                 }
                 directory = next;
             }
@@ -205,13 +220,13 @@ pub fn atomic_replace(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> anyh
             }
             require_single_link(&metadata)?;
             let Some(value) = expected else {
-                return Err(rejected("destination appeared during operation").into());
+                return Err(rejected("destination appeared during the operation. Review the current file before retrying").into());
             };
             let mut current = Vec::new();
             file.take(value.len() as u64 + 1)
                 .read_to_end(&mut current)?;
             if current != value {
-                return Err(rejected("destination changed during operation").into());
+                return Err(rejected("destination changed during the operation. Review the current file before retrying").into());
             }
             Some(metadata)
         }
@@ -228,11 +243,16 @@ pub fn atomic_replace(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> anyh
         _ => false,
     };
     if !unchanged {
-        return Err(rejected("destination changed during operation").into());
+        return Err(rejected(
+            "destination changed during the operation. Review the current file before retrying",
+        )
+        .into());
     }
     fs::renameat(&parent, output.name.as_str(), &parent, name)?;
     #[cfg(target_os = "linux")]
-    fs::fsync(&parent)?;
+    fs::fsync(&parent).context(
+        "file was replaced but the directory could not be synced. Check the file before retrying",
+    )?;
     Ok(())
 }
 

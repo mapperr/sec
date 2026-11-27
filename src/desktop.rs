@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
@@ -59,32 +59,47 @@ fn otp(data: &[u8]) -> Result<Vec<u8>> {
         fields.next().is_none(),
         "OTP entry has multiple 'totp:' lines. Keep exactly one"
     );
-    ensure!(!field.is_empty(), "OTP entry has an empty 'totp:' field");
+    ensure!(
+        !field.is_empty(),
+        "OTP entry has an empty 'totp:' field. Add the Base32 seed after `totp:`"
+    );
     let encoded = Zeroizing::new(field.to_ascii_uppercase());
     let bare = encoded.trim_end_matches('=');
     if bare.len() != encoded.len() {
         let pads = (8 - bare.len() % 8) % 8;
-        ensure!(pads == encoded.len() - bare.len(), "invalid OTP padding");
+        ensure!(
+            pads == encoded.len() - bare.len(),
+            "invalid Base32 padding in the TOTP seed. Check the seed supplied by your service"
+        );
     }
     let seed = Zeroizing::new(
         BASE32_NOPAD
             .decode(bare.as_bytes())
-            .context("OTP entry contains an invalid Base32 seed")?,
+            .map_err(|_| anyhow::anyhow!("invalid Base32 seed in the OTP entry. Check the `totp:` field for a valid seed from your service"))?,
     );
-    ensure!(!seed.is_empty(), "empty OTP seed");
+    ensure!(
+        !seed.is_empty(),
+        "OTP entry has an empty seed. Supply a Base32 seed in the `totp:` field"
+    );
     if let Some(command) = c::var("SEC_STORE_OTP_CMD") {
         let mut input = encoded.as_bytes().to_vec();
         input.push(b'\n');
-        let code = c::run(&mut custom(command), Some(input), 128)?;
+        let code = c::run(&mut custom(command), Some(input), 128)
+            .context("run the OTP generator selected by SEC_STORE_OTP_CMD")?;
         let trimmed = code.strip_suffix(b"\n").unwrap_or(&code);
         ensure!(
             matches!(trimmed.len(), 6..=8) && trimmed.iter().all(u8::is_ascii_digit),
-            "invalid OTP generator output"
+            "the generator selected by SEC_STORE_OTP_CMD must write a 6- to 8-digit code to standard output"
         );
         return Ok([trimmed, b"\n"].concat());
     }
-    let counter = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 30;
+    let counter = SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch. Correct the date and time before generating TOTP")?.as_secs() / 30;
     Ok(format!("{:06}\n", totp(&seed, counter)?).into_bytes())
+}
+
+fn otp_entry(name: &str) -> Result<Vec<u8>> {
+    otp(&entry(name, 65536)?).with_context(|| format!("generate TOTP for entry {name:?}"))
 }
 
 fn totp(seed: &[u8], counter: u64) -> Result<u32> {
@@ -97,19 +112,27 @@ fn totp(seed: &[u8], counter: u64) -> Result<u32> {
 }
 
 fn send_input(command: &mut Command, data: &[u8]) -> Result<(Child, io::Result<()>)> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start {:?}", command.get_program()))?;
+    let mut child = command.stdin(Stdio::piped()).spawn().with_context(|| {
+        format!(
+            "start {:?}. Check that the desktop helper is available on PATH",
+            command.get_program()
+        )
+    })?;
     let written = child.stdin.take().unwrap().write_all(data);
     Ok((child, written))
 }
 
 fn consume(command: &mut Command, data: &[u8]) -> Result<()> {
     let (mut child, written) = send_input(command, data)?;
-    let status = child.wait()?;
-    written?;
-    ensure!(status.success(), "{:?} failed", command.get_program());
+    let program = command.get_program();
+    let status = child
+        .wait()
+        .with_context(|| format!("wait for {program:?}"))?;
+    ensure!(
+        status.success(),
+        "{program:?} exited with {status}. Check the desktop helper's stderr and session configuration"
+    );
+    written.with_context(|| format!("send data to {program:?}"))?;
     Ok(())
 }
 
@@ -118,7 +141,10 @@ fn timed_wayland_copy(command: &mut Command, data: &[u8]) -> Result<()> {
     let (mut child, written) =
         send_input(command.stdout(Stdio::null()).stderr(Stdio::null()), data)?;
     if let Some(status) = child.wait_timeout(Duration::from_millis(150))? {
-        ensure!(status.success(), "wl-copy failed with {status}");
+        ensure!(
+            status.success(),
+            "wl-copy failed with {status}. Check the Wayland session and the wl-copy installation"
+        );
     } else {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -129,10 +155,12 @@ fn timed_wayland_copy(command: &mut Command, data: &[u8]) -> Result<()> {
 
 fn clipboard(data: &[u8]) -> Result<()> {
     if let Some(command) = c::var("SEC_STORE_FZF_CLIP_CMD") {
-        return consume(&mut custom(command), data);
+        return consume(&mut custom(command), data)
+            .context("copy using the helper selected by SEC_STORE_FZF_CLIP_CMD");
     }
     if cfg!(windows) {
-        let value = c::utf8(data)?;
+        let value =
+            c::utf8(data).context("clip.exe requires text. Select an entry with UTF-8 text")?;
         let utf16 = [0xfeff]
             .into_iter()
             .chain(value.encode_utf16())
@@ -188,7 +216,9 @@ fn clipboard(data: &[u8]) -> Result<()> {
     if c::on("SEC_STORE_FZF_ALLOW_PERSISTENT_CLIPBOARD") {
         return consume(Command::new("xsel").args(["--clipboard", "--input"]), data);
     }
-    bail!("no supported clipboard helper")
+    bail!(
+        "no supported clipboard helper found. Install wl-copy for Wayland or xclip for X11, or set SEC_STORE_FZF_CLIP_CMD to a trusted clipboard command"
+    )
 }
 
 fn display(data: &[u8]) -> Vec<u8> {
@@ -210,21 +240,25 @@ fn type_entry(name: &str, default_delay: f64) -> Result<()> {
     let canonical = store::entry(name_only)?;
     let base = canonical.rsplit('/').next().unwrap_or_default();
     let data = entry(name, c::SECRET)?;
-    let first = c::utf8(first_line(&data))?;
+    let first = c::utf8(first_line(&data))
+        .with_context(|| format!("the first line of {name:?} must be UTF-8 text to type it"))?;
     ensure!(
         !first.chars().any(char::is_control) && !base.chars().any(char::is_control),
-        "control bytes are not supported in typed text"
+        "first line of {name:?} contains a control character. Use an entry with a plain-text first line"
     );
+    let delay_setting = "SEC_STORE_TYPE_WAIT must be a number of seconds between 0 and 60";
     let delay = match c::var("SEC_STORE_TYPE_WAIT") {
-        Some(value) => value.to_str().context("invalid typing delay")?.parse()?,
+        Some(value) => value
+            .to_str()
+            .context(delay_setting)?
+            .parse()
+            .context(delay_setting)?,
         None => default_delay,
     };
-    ensure!(
-        (0.0..=60.0).contains(&delay),
-        "typing delay must be between 0 and 60 seconds"
-    );
+    ensure!((0.0..=60.0).contains(&delay), "{delay_setting}");
     std::thread::sleep(Duration::from_secs_f64(delay));
     platform_type(base, first)
+        .with_context(|| format!("type entry {name:?} into the focused window"))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -236,20 +270,27 @@ fn platform_type(base: &str, data: &str) -> Result<()> {
             "xdotool".into()
         }
     });
-    let program = which::which(&tool)?;
+    ensure!(
+        tool == "xdotool" || tool == "wtype",
+        "SEC_STORE_TYPING_TOOL must be xdotool for X11 or wtype for Wayland"
+    );
+    let program = which::which(&tool).with_context(|| format!("typing helper {tool:?} is unavailable. Install it and check PATH and the desktop session"))?;
     if tool == "xdotool" {
         let active = || -> Result<String> {
             let value = c::run(Command::new(&program).arg("getactivewindow"), None, 64)?;
             let result = c::utf8(&value)?.trim().to_owned();
             ensure!(
                 !result.is_empty() && result.bytes().all(|c| c.is_ascii_digit()),
-                "cannot verify active X11 window"
+                "could not verify a focused X11 window. Focus the intended window and check DISPLAY"
             );
             Ok(result)
         };
         let window = active()?;
         for (value, key) in [(base, false), ("Tab", true), (data, false)] {
-            ensure!(active()? == window, "active window changed; typing stopped");
+            ensure!(
+                active()? == window,
+                "active window changed during typing. Review the target window and refocus it before retrying"
+            );
             let mut command = Command::new(&program);
             if key {
                 consume(
@@ -270,16 +311,14 @@ fn platform_type(base: &str, data: &str) -> Result<()> {
                 )?;
             }
         }
-    } else if tool == "wtype" {
+    } else {
         ensure!(
             c::on("SEC_STORE_TYPE_ALLOW_UNVERIFIED"),
-            "Wayland requires an explicit opt-in for unverified typing"
+            "wtype cannot verify the focused Wayland window. Use it with SEC_STORE_TYPE_ALLOW_UNVERIFIED=1 only in a trusted session with the intended window focused"
         );
         consume(Command::new(&program).arg("-"), base.as_bytes())?;
         consume(Command::new(&program).args(["-k", "Tab"]), b"")?;
         consume(Command::new(&program).arg("-"), data.as_bytes())?;
-    } else {
-        bail!("expected wtype or xdotool");
     }
     Ok(())
 }
@@ -305,21 +344,25 @@ fn platform_type(base: &str, data: &str) -> Result<()> {
 
     let active = || -> Result<i32> {
         const QUERY: &str = "tell application \"System Events\" to get unix id of the first application process whose frontmost is true";
-        let value = c::run(Command::new("osascript").args(["-e", QUERY]), None, 64)?;
+        let value = c::run(Command::new("osascript").args(["-e", QUERY]), None, 64)
+            .context("identify the focused macOS process. Check osascript's stderr and Automation access to System Events")?;
         let pid: i32 = c::utf8(&value)?.trim().parse()?;
         ensure!(pid > 0, "cannot verify focused process");
         Ok(pid)
     };
     ensure!(
         unsafe { CGPreflightPostEventAccess() },
-        "macOS Accessibility permission is required"
+        "macOS Accessibility permission is required for typing. Check Privacy & Security > Accessibility for the terminal or app invoking sec"
     );
     let target = active()?;
     for (value, code) in [(base, 0), ("", 48), (data, 0)] {
         if value.is_empty() && code == 0 {
             continue;
         }
-        ensure!(active()? == target, "focus changed; typing stopped");
+        ensure!(
+            active()? == target,
+            "the focused macOS process changed during typing. Review the target window and refocus it before retrying"
+        );
         // CoreGraphics accepts short Unicode sequences per keyboard event.
         let utf16 = value.encode_utf16().collect::<Vec<_>>();
         let mut rest = utf16.as_slice();
@@ -360,15 +403,18 @@ fn platform_type(base: &str, data: &str) -> Result<()> {
     };
     ensure!(
         c::on("SEC_STORE_TYPE_ALLOW_UNVERIFIED"),
-        "Windows cannot pin SendInput to a window; an explicit opt-in is required"
+        "Windows SendInput cannot target a specific window. Use SEC_STORE_TYPE_ALLOW_UNVERIFIED=1 only in a trusted session with the intended window focused"
     );
     let target = unsafe { GetForegroundWindow() };
-    ensure!(!target.is_null(), "no focused window");
+    ensure!(
+        !target.is_null(),
+        "no focused Windows window. Focus the intended window before typing the entry"
+    );
     for (value, tab) in [(base, false), ("", true), (data, false)] {
         let emit = |key: u16, scan, flags| -> Result<()> {
             ensure!(
                 unsafe { GetForegroundWindow() } == target,
-                "focus changed; typing stopped"
+                "the focused Windows window changed during typing. Review the target window and refocus it before retrying"
             );
             let make = |up| INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -385,7 +431,7 @@ fn platform_type(base: &str, data: &str) -> Result<()> {
             let events = [make(0), make(KEYEVENTF_KEYUP)];
             ensure!(
                 unsafe { SendInput(2, events.as_ptr(), std::mem::size_of::<INPUT>() as i32) } == 2,
-                "Windows declined synthesized input"
+                "Windows rejected the typing event. Check that the target window and sec run at compatible privilege levels"
             );
             Ok(())
         };
@@ -404,7 +450,8 @@ fn view(name: &str) -> Result<()> {
     let data = entry(name, c::SECRET)?;
     let text = display(&data);
     if let Some(pager) = c::var("SEC_STORE_FZF_PAGER") {
-        return consume(&mut custom(pager), &text);
+        return consume(&mut custom(pager), &text)
+            .context("show the entry using the pager selected by SEC_STORE_FZF_PAGER");
     }
     if let Ok(less) = which::which("less") {
         return consume(
@@ -424,7 +471,7 @@ fn dispatch(action: &str, name: &str, in_menu: bool) -> Result<()> {
     match action {
         "--copy-first" => clipboard(first_line(&entry(name, c::SECRET)?)),
         "--copy-full" => clipboard(&entry(name, c::SECRET)?),
-        "--otp" => clipboard(first_line(&otp(&entry(name, 65536)?)?)),
+        "--otp" => clipboard(first_line(&otp_entry(name)?)),
         "--copy-name" => clipboard(path.rsplit('/').next().unwrap_or(path).as_bytes()),
         "--copy-path" => clipboard(name.as_bytes()),
         "--view" => view(name),
@@ -447,7 +494,7 @@ fn dispatch(action: &str, name: &str, in_menu: bool) -> Result<()> {
             store::cli(&[command.into(), name.into()])?;
             Ok(())
         }
-        _ => bail!("unknown interactive action"),
+        _ => Err(crate::help::invalid_arguments(&["store", "fzf"])),
     }
 }
 
@@ -503,7 +550,7 @@ fn fzf(args: &[String]) -> Result<()> {
             let result = match (action.as_str(), rest) {
                 ("--new", []) => new_entry(),
                 (action, [name]) => dispatch(action, name, true),
-                _ => bail!("invalid fzf action arguments"),
+                _ => return Err(crate::help::invalid_arguments(&["store", "fzf"])),
             };
             match result {
                 Ok(()) if matches!(action.as_str(), "--view" | "--policy") => pause()?,
@@ -517,7 +564,7 @@ fn fzf(args: &[String]) -> Result<()> {
         [action, name] if action.starts_with("--") => dispatch(action, name, false)?,
         [] => fzf_menu("")?,
         [prefix] if !prefix.starts_with("--") => fzf_menu(prefix)?,
-        _ => bail!("invalid fzf arguments. Run sec store fzf --help"),
+        _ => return Err(crate::help::invalid_arguments(&["store", "fzf"])),
     }
     Ok(())
 }
@@ -579,11 +626,15 @@ fn fzf_menu(prefix: &str) -> Result<()> {
     }
     let entries = store::list(&store::selected()?, prefix)?;
     // Let fzf exit normally so it can restore the terminal modes.
-    let result = c::capture(&mut command, Some(fzf_input(&entries)), c::CONFIG, None)?;
+    let result = c::capture(&mut command, Some(fzf_input(&entries)), c::CONFIG, None)
+        .context("open the fzf store menu. Install fzf or check the executable selected by SEC_STORE_FZF_FZF")?;
     if result.status.success() {
         io::stdout().write_all(&result.out)?;
     } else if !matches!(result.status.code(), Some(1 | 130)) {
-        bail!("fzf exited with {}", result.status);
+        bail!(
+            "fzf exited with {}. Check fzf's stderr, terminal access, FZF_DEFAULT_OPTS, and FZF_DEFAULT_OPTS_FILE",
+            result.status
+        );
     }
     Ok(())
 }
@@ -627,12 +678,15 @@ fn fzf_menu(prefix: &str) -> Result<()> {
             Some(fzf_input(&entries)),
             c::CONFIG,
             None,
-        )?;
+        ).context("open the fzf store menu. Install fzf or check the executable selected by SEC_STORE_FZF_FZF")?;
         if !result.status.success() {
             if matches!(result.status.code(), Some(1 | 130)) {
                 return Ok(());
             }
-            bail!("fzf exited with {}", result.status);
+            bail!(
+                "fzf exited with {}. Check fzf's stderr, terminal access, FZF_DEFAULT_OPTS, and FZF_DEFAULT_OPTS_FILE",
+                result.status
+            );
         }
         let mut lines = c::utf8(&result.out)?.lines();
         query = lines.next().unwrap_or_default().to_owned();
@@ -683,15 +737,13 @@ pub fn cli(component: &str, args: &[String]) -> Result<i32> {
             if c::var("SEC_STORE_OTP_DEBUG").is_some() {
                 eprintln!("sec store otp: reading {name:?}");
             }
-            io::stdout().write_all(&otp(&entry(name, 65536)?)?)?;
+            io::stdout()
+                .write_all(&otp_entry(name)?)
+                .context("write TOTP code to standard output")?;
         }
         ("type", [name]) => type_entry(name, 0.0)?,
         ("fzf", args) => fzf(args)?,
-        _ => {
-            return Err(anyhow!(
-                "sec store {component} requires one entry. Run sec store {component} --help"
-            ));
-        }
+        _ => return Err(crate::help::invalid_arguments(&["store", component])),
     }
     Ok(0)
 }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{fs::File, process::Command};
 
 #[cfg(target_os = "linux")]
@@ -17,7 +17,6 @@ pub fn program(path: &str, _pinned: Option<&File>) -> String {
 
 #[cfg(unix)]
 pub fn spawn(command: &mut Command, lease: &File, pinned: Option<&File>) -> Result<i32> {
-    use anyhow::Context;
     use rustix::{
         process::{Pid, kill_process_group},
         termios::{tcgetpgrp, tcsetpgrp},
@@ -42,11 +41,11 @@ pub fn spawn(command: &mut Command, lease: &File, pinned: Option<&File>) -> Resu
     let signal = Arc::new(AtomicUsize::new(0));
     let mut signals = Vec::new();
     for number in [SIGHUP, SIGINT, SIGTERM] {
-        signals.push(flag::register_usize(
-            number,
-            signal.clone(),
-            number as usize,
-        )?);
+        signals.push(
+            flag::register_usize(number, signal.clone(), number as usize).with_context(|| {
+                format!("register signal handler {number} for command supervision")
+            })?,
+        );
     }
     let lease = lease.as_raw_fd();
     let pinned = pinned.map(AsRawFd::as_raw_fd);
@@ -61,7 +60,7 @@ pub fn spawn(command: &mut Command, lease: &File, pinned: Option<&File>) -> Resu
             Ok(())
         });
     }
-    let mut child = command.spawn().context("launch approved command")?;
+    let mut child = command.spawn().context("start the executable. Check its execute permissions and any required interpreter or dynamic loader")?;
     let group = Pid::from_raw(child.id() as i32).context("child has no process group")?;
     let tty = crate::common::terminal().ok().map(|(_, output)| output);
     let foreground = rustix::process::getpgrp();
@@ -82,7 +81,10 @@ pub fn spawn(command: &mut Command, lease: &File, pinned: Option<&File>) -> Resu
     let result = (|| -> Result<i32> {
         let mut deadline = None;
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = child
+                .try_wait()
+                .context("check whether the command has exited")?
+            {
                 let number = signal.load(Ordering::Relaxed) as i32;
                 return Ok(if number != 0 {
                     128 + number
@@ -100,7 +102,9 @@ pub fn spawn(command: &mut Command, lease: &File, pinned: Option<&File>) -> Resu
                 deadline = Some(Instant::now() + Duration::from_secs(5));
             } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 let _ = kill_process_group(group, rustix::process::Signal::KILL);
-                child.wait()?;
+                child
+                    .wait()
+                    .context("wait for the command after terminating its process group")?;
                 return Ok(128 + number as i32);
             }
             thread::sleep(Duration::from_millis(20));
@@ -135,7 +139,8 @@ pub fn spawn(command: &mut Command, _lease: &File, _pinned: Option<&File>) -> Re
     };
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if raw.is_null() {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error())
+            .context("create the Windows job object used to supervise the command");
     }
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -149,23 +154,32 @@ pub fn spawn(command: &mut Command, _lease: &File, _pinned: Option<&File>) -> Re
         )
     } == 0
     {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error())
+            .context("configure the Windows job object to clean up child processes");
     }
     use std::os::windows::process::CommandExt as _;
     use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-    let mut process = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+    let mut process = command
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .context("start the Windows executable. Check its permissions and required DLLs")?;
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
         let err = io::Error::last_os_error();
         let _ = process.kill();
         let _ = process.wait();
-        return Err(err.into());
+        return Err(err).context("attach the command to its Windows job object. Check whether the parent process restricts nested job objects");
     }
     if let Err(error) = resume_primary(process.id()) {
         let _ = process.kill();
         let _ = process.wait();
-        return Err(error);
+        return Err(error)
+            .context("resume the command after attaching it to the Windows job object");
     }
-    Ok(process.wait()?.code().unwrap_or(1))
+    Ok(process
+        .wait()
+        .context("wait for the Windows command to exit")?
+        .code()
+        .unwrap_or(1))
 }
 
 #[cfg(windows)]

@@ -15,6 +15,12 @@ impl Topic {
         self.names.split('|').next().unwrap()
     }
 
+    fn child(&self, word: &str) -> Option<&'static Topic> {
+        self.children
+            .iter()
+            .find(|child| child.names.split('|').any(|name| name == word))
+    }
+
     fn print(&self, path: &str) {
         if path == "sec" {
             println!("sec {}", env!("CARGO_PKG_VERSION"));
@@ -81,14 +87,36 @@ fn find<'a>(path: impl IntoIterator<Item = &'a OsString>) -> Option<(&'static To
     let mut canonical = String::from("sec");
     for word in path {
         let word = word.to_str()?;
-        topic = topic
-            .children
-            .iter()
-            .find(|child| child.names.split('|').any(|name| name == word))?;
+        topic = topic.child(word)?;
         canonical.push(' ');
         canonical.push_str(topic.name());
     }
     Some((topic, canonical))
+}
+
+pub fn invalid_arguments(path: &[&str]) -> anyhow::Error {
+    let mut topic = &SEC;
+    let mut command = String::from("sec");
+    for word in path {
+        let Some(child) = topic.child(word) else {
+            break;
+        };
+        topic = child;
+        command.push(' ');
+        command.push_str(topic.name());
+    }
+    let problem = if topic.children.is_empty() {
+        "invalid arguments"
+    } else {
+        "invalid command or arguments"
+    };
+    anyhow::anyhow!("{problem} for `{command}`. Run `{command} --help` for usage")
+}
+
+pub fn has_subcommand(group: &str, word: &str) -> bool {
+    SEC.child(group)
+        .and_then(|topic| topic.child(word))
+        .is_some()
 }
 
 pub fn show(args: &[OsString]) -> Result<bool> {
@@ -101,7 +129,7 @@ pub fn show(args: &[OsString]) -> Result<bool> {
         return Ok(true);
     }
     if let Some(index) = args.iter().position(|arg| arg == "help")
-        && let Some((parent, _)) = find(&args[..index])
+        && let Some((parent, parent_path)) = find(&args[..index])
         && (!parent.children.is_empty() || matches!(parent.name(), "fzf" | "otp" | "type"))
     {
         let suffix = &args[index + 1..];
@@ -109,8 +137,9 @@ pub fn show(args: &[OsString]) -> Result<bool> {
             Some((flag, rest)) if flag == "--help" || flag == "-h" => rest,
             _ => suffix,
         };
-        let (topic, path) = find(args[..index].iter().chain(suffix))
-            .context("unknown help topic. Run sec --help for available commands")?;
+        let (topic, path) = find(args[..index].iter().chain(suffix)).with_context(|| {
+            format!("unknown help topic. Run `{parent_path} --help` for available commands")
+        })?;
         topic.print(&path);
         return Ok(true);
     }

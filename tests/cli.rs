@@ -143,6 +143,10 @@ fn recipient_only_prints_valid_public_material() {
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("SEC_RECIPIENT"), "{error}");
+    assert!(error.contains("line 1"), "{error}");
+    assert!(!error.contains("invalid fixture"), "{error}");
 }
 
 #[cfg(unix)]
@@ -186,6 +190,68 @@ mod unix {
         let result = pipe(command(&root).arg("d").env("SEC_IDENTITY", key), &cipher);
         ok(&result);
         assert_eq!(result.stdout, plain);
+    }
+
+    #[test]
+    fn decryption_errors_distinguish_a_wrong_identity_from_invalid_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let key = root.join("identity");
+        let identity = x25519::Identity::generate();
+        write_key(&key, &identity);
+        let wrong_recipient = x25519::Identity::generate().to_public();
+        let plaintext = b"synthetic plaintext marker";
+        let cipher = age::encrypt(&wrong_recipient, plaintext).unwrap();
+        for (input, expected) in [
+            (cipher.as_slice(), "sec identity --all"),
+            (plaintext.as_slice(), "read age header"),
+        ] {
+            let result = pipe(command(&root).arg("d").env("SEC_IDENTITY", &key), input);
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains("decrypt standard input"), "{error}");
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("synthetic plaintext marker"), "{error}");
+        }
+    }
+
+    #[test]
+    fn manifest_and_store_errors_point_to_the_input_without_showing_secret_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let manifest = root.join("manifests/dev");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::create_dir(root.join("secrets")).unwrap();
+        fs::write(
+            &manifest,
+            "# fixture\nset INVALID-NAME=secret-value-marker\n",
+        )
+        .unwrap();
+
+        let result = command(&root)
+            .env("SEC_STORE_DIR", &root)
+            .args(["run", "--manifest", "dev"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("manifests/dev"), "{error}");
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains("environment variable name"), "{error}");
+        assert!(!error.contains("secret-value-marker"), "{error}");
+
+        let result = command(&root)
+            .env("SEC_STORE_DIR", &root)
+            .args(["store", "get", "missing"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("secrets/missing.age"), "{error}");
+        assert!(error.contains("sec store ls"), "{error}");
     }
 
     #[test]

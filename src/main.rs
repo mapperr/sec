@@ -22,7 +22,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<bool> {
-    let command = args.next().context("missing command")?;
+    let command = args.next().ok_or_else(|| help::invalid_arguments(&[]))?;
     let args: Vec<_> = args.collect();
     match command.to_str() {
         Some("version" | "--version" | "-V") if args.is_empty() => {
@@ -43,17 +43,19 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<bool> {
             }
         }
         Some("e") => {
-            let legacy = config::legacy_self()?;
+            let armor = env::var("SEC_ARMOR").as_deref() == Ok("1");
+            if args.is_empty() && !armor && io::stdout().is_terminal() {
+                bail!(
+                    "binary ciphertext cannot be written to the terminal. Redirect standard output to a file or set SEC_ARMOR=1 for text output"
+                );
+            }
+            let legacy = config::legacy_self().context("select the encryption identity. To encrypt for explicit recipients, set SEC_RECIPIENTS_FILE or SEC_RECIPIENTS")?;
             let recipients = if legacy.is_none() {
                 config::recipients()?
             } else {
                 Vec::new()
             };
-            let armor = env::var("SEC_ARMOR").as_deref() == Ok("1");
             if args.is_empty() {
-                if !armor && io::stdout().is_terminal() {
-                    bail!("redirect encrypted output or set SEC_ARMOR=1");
-                }
                 if common::var("SEC_DEBUG").is_some() {
                     eprintln!("sec: encrypting input stream");
                 }
@@ -63,9 +65,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<bool> {
                     &recipients,
                     legacy.as_deref(),
                     armor,
-                )?;
+                )
+                .context("encrypt standard input")?;
             } else {
-                return apply_paths(&args, "encrypted", |path| {
+                return apply_paths(&args, "encrypt", |path| {
                     platform::transform_in_place(path, |input, output| {
                         crypto::encrypt_to(input, output, &recipients, legacy.as_deref(), armor)
                     })
@@ -73,24 +76,31 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<bool> {
             }
         }
         Some("d") => {
-            let identities = config::decryption()?;
+            if args.is_empty() && io::stdout().is_terminal() {
+                bail!(
+                    "decryption would send plaintext to the terminal. Redirect standard output to a private file or pipe it to a trusted consumer"
+                );
+            }
+            let identities = config::decryption().context("load identities for decryption")?;
             if args.is_empty() {
-                if io::stdout().is_terminal() {
-                    bail!("redirect decrypted output to a private file or trusted consumer");
-                }
                 if common::var("SEC_DEBUG").is_some() {
                     eprintln!("sec: decrypting input stream");
                 }
-                crypto::decrypt_from(io::stdin().lock(), io::stdout().lock(), &identities)?;
+                crypto::decrypt_from(io::stdin().lock(), io::stdout().lock(), &identities)
+                    .context("decrypt standard input")?;
             } else {
-                return apply_paths(&args, "decrypted", |path| {
+                return apply_paths(&args, "decrypt", |path| {
                     platform::transform_in_place(path, |input, output| {
                         crypto::decrypt_from(input, output, &identities)
                     })
                 });
             }
         }
-        _ => bail!("unknown command or invalid arguments. Run sec --help for available commands"),
+        _ => {
+            return Err(help::invalid_arguments(&[command
+                .to_str()
+                .unwrap_or_default()]));
+        }
     }
     Ok(true)
 }
@@ -104,8 +114,8 @@ fn apply_paths(
     let mut stderr = io::stderr().lock();
     for filename in args {
         let path = Path::new(filename);
-        match transform(path).with_context(|| format!("process {:?}", path)) {
-            Ok(()) => writeln!(stderr, "sec: {path:?} {operation}")?,
+        match transform(path).with_context(|| format!("{operation} {path:?} in place")) {
+            Ok(()) => writeln!(stderr, "sec: {path:?} {operation}ed")?,
             Err(error) => {
                 ok = false;
                 writeln!(stderr, "sec: {error:#}")?;
@@ -146,10 +156,14 @@ fn dispatch() -> Result<i32> {
 
     let args = rest
         .iter()
-        .map(|arg| {
-            arg.to_str()
-                .map(str::to_owned)
-                .context("command argument is not valid UTF-8")
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.to_str().map(str::to_owned).with_context(|| {
+                format!(
+                    "argument {} to `sec {command}` is not valid UTF-8. Use UTF-8 arguments",
+                    index + 1
+                )
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     match command {

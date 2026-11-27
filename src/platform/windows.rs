@@ -32,6 +32,7 @@ use windows_sys::Win32::{
 };
 
 use super::{open_regular, rejected};
+use anyhow::Context;
 
 pub fn open_read(path: &Path) -> io::Result<File> {
     let _parents = ancestors(parent(path)?, false)?;
@@ -47,7 +48,9 @@ pub fn open_read(path: &Path) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
-            return Err(rejected("refusing a reparse point or multiply linked file"));
+            return Err(rejected(
+                "file is a reparse point or has multiple hard links. Use a regular file with a single link",
+            ));
         }
         Ok(file)
     })
@@ -134,7 +137,7 @@ fn require_private(file: &File) -> io::Result<()> {
         }
     {
         return Err(rejected(
-            "identity or directory needs a trusted owner and a private DACL",
+            "file or directory needs a trusted owner and a private access control list. Check ownership and permissions in Windows Security properties",
         ));
     }
     let mut information = ACL_SIZE_INFORMATION::default();
@@ -161,7 +164,7 @@ fn require_private(file: &File) -> io::Result<()> {
             || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
         {
             return Err(rejected(
-                "identity DACL contains an unsupported access rule",
+                "access control list contains an unsupported rule. Check the inherited and explicit rules in Windows Security properties",
             ));
         }
         let sid = unsafe {
@@ -177,7 +180,9 @@ fn require_private(file: &File) -> io::Result<()> {
                     || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
         };
         if !allowed {
-            return Err(rejected("identity DACL grants access to another account"));
+            return Err(rejected(
+                "access control list grants access to another account. Limit it to the current user, SYSTEM and Administrators",
+            ));
         }
     }
     Ok(())
@@ -307,11 +312,15 @@ pub fn atomic_replace(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> anyh
             file.take(value.len() as u64 + 1)
                 .read_to_end(&mut current)?;
             if current != value {
-                anyhow::bail!("destination changed during operation");
+                anyhow::bail!(
+                    "destination changed during the operation. Review the current file before retrying"
+                );
             }
         }
         (Err(error), _) => return Err(error.into()),
-        _ => anyhow::bail!("destination appeared during operation"),
+        _ => anyhow::bail!(
+            "destination appeared during the operation. Review the current file before retrying"
+        ),
     }
     let mut output = tempfile::Builder::new()
         .prefix(".sec-")
@@ -328,18 +337,23 @@ pub fn transform_in_place(
     transform: impl FnOnce(&mut File, &mut File) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let parent = parent(path)?;
-    let handles = ancestors(parent, false)?;
-    require_private(handles.last().unwrap())?;
-    let _lock = write_lock(parent)?;
-    let mut source = open_read(path)?;
+    let handles = ancestors(parent, false).context("open the parent directory. Check that the path uses real directories without reparse points")?;
+    require_private(handles.last().unwrap()).context("check the parent directory is private")?;
+    let _lock = write_lock(parent).context("lock the parent directory")?;
+    let mut source =
+        open_read(path).context("open the input file. Check that it exists and is readable")?;
     let mut output = tempfile::Builder::new()
         .prefix(".sec-")
-        .tempfile_in(parent)?;
-    require_private(output.as_file())?;
+        .tempfile_in(parent)
+        .context("create a private temporary file beside the input")?;
+    require_private(output.as_file()).context("check access permissions on the temporary file")?;
     transform(&mut source, output.as_file_mut())?;
-    output.as_file().sync_all()?;
+    output
+        .as_file()
+        .sync_all()
+        .context("sync the temporary file. Check free space and filesystem health")?;
     drop(source);
-    output.persist(path).map_err(|error| error.error)?;
+    output.persist(path).map_err(|error| error.error).context("replace the input with the processed file. Check that no other application is holding it open")?;
     Ok(())
 }
 
