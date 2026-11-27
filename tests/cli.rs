@@ -255,35 +255,45 @@ mod unix {
     }
 
     #[test]
-    fn opening_store_entries_and_identities_reports_the_rejected_ancestor() {
+    fn opening_store_entries_and_identities_checks_ancestor_permissions() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let ancestor = root.join("ancestor");
         let store = ancestor.join("store");
-        fs::create_dir_all(store.join("secrets")).unwrap();
+        fs::create_dir(&ancestor).unwrap();
         let key = store.join("identity");
-        write_key(&key, &x25519::Identity::generate());
-        let entry = store.join("secrets/fixture.age");
-        fs::write(&entry, b"synthetic ciphertext fixture").unwrap();
-
-        for (mode, reason) in [(0o100, "for reading"), (0o777, "mode 0777")] {
-            fs::set_permissions(&ancestor, fs::Permissions::from_mode(mode)).unwrap();
-            let can_open_files = fs::File::open(&key).is_ok() && fs::File::open(&entry).is_ok();
-            let can_list_ancestor = fs::read_dir(&ancestor).is_ok();
-            let identity = command(&root)
-                .arg("identity")
-                .env("SEC_IDENTITY", &key)
-                .output();
-            let entry = command(&root)
-                .args(["store", "get", "fixture"])
+        let make = || {
+            let mut command = command(&root);
+            command
                 .env("SEC_STORE_DIR", &store)
+                .env("SEC_STORE_ALLOW_SELF", "1")
                 .env("SEC_IDENTITY", &key)
-                .output();
+                .env("XDG_STATE_HOME", ancestor.join("state"));
+            command
+        };
+        ok(&make().args(["store", "init"]).output().unwrap());
+        write_key(&key, &x25519::Identity::generate());
+        let plaintext = b"synthetic store fixture";
+        ok(&pipe(make().args(["store", "put", "fixture"]), plaintext));
+
+        for (mode, reason) in [(0o100, "for traversal"), (0o777, "mode 0777")] {
+            fs::set_permissions(&ancestor, fs::Permissions::from_mode(mode)).unwrap();
+            let can_open_files = fs::File::open(&key).is_ok()
+                && fs::File::open(store.join("secrets/fixture.age")).is_ok();
+            let can_list_ancestor = fs::read_dir(&ancestor).is_ok();
+            let identity = make().arg("identity").output();
+            let entry = make().args(["store", "get", "fixture"]).output();
             fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
 
             assert!(can_open_files, "the fixtures must remain directly readable");
-            // A privileged test runner can open even an execute-only directory.
-            if mode == 0o100 && can_list_ancestor {
+            if mode == 0o100
+                && (cfg!(any(target_os = "linux", target_os = "android")) || can_list_ancestor)
+            {
+                let identity = identity.unwrap();
+                ok(&identity);
+                let entry = entry.unwrap();
+                ok(&entry);
+                assert_eq!(entry.stdout, plaintext);
                 continue;
             }
             for result in [identity.unwrap(), entry.unwrap()] {
@@ -360,6 +370,21 @@ mod unix {
             .output()
             .unwrap();
         assert!(!refused.status.success());
+
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let directory_link = root.join("directory-link");
+        symlink(&root, &directory_link).unwrap();
+        let refused = command(&root)
+            .arg("identity")
+            .env("SEC_IDENTITY", directory_link.join("identity"))
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            error.contains(&format!("directory {directory_link:?}")),
+            "{error}"
+        );
 
         fs::write(&path, "synthetic").unwrap();
         symlink(&path, &link).unwrap();

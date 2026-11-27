@@ -14,10 +14,14 @@ use rustix::{
 
 use super::{open_regular, rejected};
 
-const DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
+const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+// Android can permit searching / and /data while denying directory reads.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TRAVERSE: OFlags = DIRECTORY.union(OFlags::PATH);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const TRAVERSE: OFlags = DIRECTORY.union(OFlags::RDONLY);
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOFOLLOW)
@@ -30,28 +34,60 @@ fn directory_error(error: rustix::io::Errno, context: String) -> io::Error {
     io::Error::new(kind, error.into_boxed_dyn_error())
 }
 
-fn open_root_directory() -> io::Result<OwnedFd> {
-    fs::open("/", DIRECTORY, Mode::empty())
-        .map_err(|error| directory_error(error, "open directory \"/\" for reading".into()))
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn android_system_present(root: &OwnedFd) -> bool {
+    // Detect Android for Linux binaries too. The marker and its parents must be
+    // protected by root so ordinary Linux users cannot opt into Android trust.
+    let Ok(system) = fs::openat(root, "system", TRAVERSE, Mode::empty()) else {
+        return false;
+    };
+    let Ok(framework) = fs::openat(&system, "framework", TRAVERSE, Mode::empty()) else {
+        return false;
+    };
+    let trusted = |info: fs::Stat| info.st_uid == 0 && info.st_mode & 0o022 == 0;
+    fs::fstat(&system).is_ok_and(trusted)
+        && fs::fstat(&framework).is_ok_and(trusted)
+        && fs::statat(&framework, "framework-res.apk", AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+            |info| {
+                trusted(info)
+                    && fs::FileType::from_raw_mode(info.st_mode) == fs::FileType::RegularFile
+            },
+        )
 }
 
-fn open_child_directory(parent: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
-    fs::openat(parent, name, DIRECTORY, Mode::empty())
-        .map_err(|error| directory_error(error, format!("open directory {path:?} for reading")))
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn termux_path(root: &OwnedFd, path: &Path, uid: u32) -> bool {
+    path.starts_with("/data/data/com.termux/files")
+        && (10000..=19999).contains(&(uid % 100000))
+        && (cfg!(target_os = "android") || android_system_present(root))
 }
 
-fn check_directory(directory: &OwnedFd, path: &Path) -> io::Result<()> {
+fn trusted_android_parent(path: &Path, uid: u32, gid: u32, mode: u32) -> bool {
+    // Android init and vold manage these two ancestors as AID_SYSTEM.
+    const AID_SYSTEM: u32 = 1000;
+    (path == Path::new("/data") || path == Path::new("/data/data"))
+        && matches!(uid, 0 | AID_SYSTEM)
+        && mode & 0o002 == 0
+        && (mode & 0o020 == 0 || matches!(gid, 0 | AID_SYSTEM))
+}
+
+fn check_directory(directory: &OwnedFd, path: &Path, owner: u32, termux: bool) -> io::Result<()> {
     let info = fs::fstat(directory)
         .map_err(|error| directory_error(error, format!("inspect directory {path:?}")))?;
-    let owner = rustix::process::geteuid().as_raw();
-    if (info.st_uid != 0 && info.st_uid != owner)
-        || (info.st_mode & 0o022 != 0 && info.st_mode & 0o1000 == 0)
+    let trusted_owner = info.st_uid == 0 || info.st_uid == owner;
+    let trusted_mode = info.st_mode & 0o022 == 0 || info.st_mode & 0o1000 != 0;
+    // macOS and Linux use different widths for st_mode.
+    #[allow(clippy::unnecessary_cast)]
+    let mode = info.st_mode as u32;
+    if !(trusted_owner && trusted_mode
+        || termux && trusted_android_parent(path, info.st_uid, info.st_gid, mode))
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "directory {path:?} has owner UID {} and mode {:04o}. The owner must be root or the current user (UID {owner}), and group- or other-writable directories require the sticky bit",
+                "directory {path:?} has owner UID {}, group GID {}, and mode {:04o}. The owner must be root or the current user (UID {owner}), and group- or other-writable directories require the sticky bit",
                 info.st_uid,
+                info.st_gid,
                 info.st_mode & 0o7777
             ),
         ));
@@ -59,17 +95,41 @@ fn check_directory(directory: &OwnedFd, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_directory(path: &Path) -> io::Result<OwnedFd> {
+fn open_directory(path: &Path, create: bool) -> io::Result<OwnedFd> {
     let path = std::path::absolute(path)?;
-    let mut directory = open_root_directory()?;
+    let mut directory = fs::open("/", TRAVERSE, Mode::empty())
+        .map_err(|error| directory_error(error, "open directory \"/\" for traversal".into()))?;
+    let owner = rustix::process::geteuid().as_raw();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let termux = termux_path(&directory, &path, owner);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let termux = false;
     let mut prefix = PathBuf::from("/");
     for part in path.components() {
         match part {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
                 prefix.push(name);
-                directory = open_child_directory(&directory, name, &prefix)?;
-                check_directory(&directory, &prefix)?;
+                let open = || fs::openat(&directory, name, TRAVERSE, Mode::empty());
+                directory = match open() {
+                    Err(rustix::io::Errno::NOENT) if create => {
+                        match fs::mkdirat(&directory, name, Mode::RWXU) {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(error) => {
+                                return Err(directory_error(
+                                    error,
+                                    format!("create directory {prefix:?}"),
+                                ));
+                            }
+                        }
+                        open()
+                    }
+                    result => result,
+                }
+                .map_err(|error| {
+                    directory_error(error, format!("open directory {prefix:?} for traversal"))
+                })?;
+                check_directory(&directory, &prefix, owner, termux)?;
             }
             _ => return Err(rejected("parent traversal in a managed file path")),
         }
@@ -85,13 +145,44 @@ fn parent_and_name(path: &Path) -> io::Result<(OwnedFd, &OsStr)> {
         .file_name()
         .ok_or_else(|| rejected("path has no filename"))?;
     Ok((
-        open_directory(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })?,
+        open_directory(
+            if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            },
+            false,
+        )?,
         name,
     ))
+}
+
+fn lockable_directory(directory: OwnedFd, _path: &Path) -> io::Result<OwnedFd> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Reopen the same directory inode for flock and fsync.
+        fs::openat(
+            &directory,
+            ".",
+            DIRECTORY.union(OFlags::RDONLY),
+            Mode::empty(),
+        )
+        .map_err(|error| directory_error(error, format!("open directory {_path:?} for locking")))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    Ok(directory)
+}
+
+fn lock_parent(path: &Path) -> io::Result<(OwnedFd, &OsStr)> {
+    let (parent, name) = parent_and_name(path)?;
+    let parent_path = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = lockable_directory(parent, parent_path)?;
+    fs::flock(&parent, FlockOperation::LockExclusive)
+        .map_err(|error| directory_error(error, format!("lock directory {parent_path:?}")))?;
+    Ok((parent, name))
 }
 
 fn require_single_link(metadata: &Metadata) -> io::Result<()> {
@@ -160,9 +251,8 @@ pub fn transform_in_place(
     path: &Path,
     transform: impl FnOnce(&mut File, &mut File) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let (parent, name) = parent_and_name(path)
+    let (parent, name) = lock_parent(path)
         .context("open the parent directory. Check that the path uses real directories with trusted ownership and permissions")?;
-    fs::flock(&parent, FlockOperation::LockExclusive).context("lock the parent directory")?;
     let mut input = File::from(fs::openat(&parent, name, READ, Mode::empty())
         .context("open the input file. Check that it exists, is readable, and is a regular file without symlinks")?);
     let before = input.metadata()?;
@@ -192,7 +282,7 @@ pub fn transform_in_place(
 }
 
 pub fn private_dir(path: &Path) -> io::Result<File> {
-    let file = File::from(open_directory(path)?);
+    let file = File::from(open_directory(path, false)?);
     let metadata = file.metadata()?;
     if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(rejected(
@@ -203,43 +293,12 @@ pub fn private_dir(path: &Path) -> io::Result<File> {
 }
 
 pub fn create_dirs(path: &Path) -> io::Result<()> {
-    let path = std::path::absolute(path)?;
-    let mut directory = open_root_directory()?;
-    let mut prefix = PathBuf::from("/");
-    for part in path.components() {
-        match part {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
-                prefix.push(name);
-                let next = match open_child_directory(&directory, name, &prefix) {
-                    Ok(next) => next,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        match fs::mkdirat(&directory, name, Mode::RWXU) {
-                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                            Err(error) => {
-                                return Err(directory_error(
-                                    error,
-                                    format!("create directory {prefix:?}"),
-                                ));
-                            }
-                        }
-                        open_child_directory(&directory, name, &prefix)?
-                    }
-                    Err(error) => return Err(error),
-                };
-                check_directory(&next, &prefix)?;
-                directory = next;
-            }
-            _ => return Err(rejected("parent traversal in a managed file path")),
-        }
-    }
-    Ok(())
+    open_directory(path, true).map(drop)
 }
 
 pub fn atomic_replace(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> anyhow::Result<()> {
     use std::io::{Read, Write};
-    let (parent, name) = parent_and_name(path)?;
-    fs::flock(&parent, FlockOperation::LockExclusive)?;
+    let (parent, name) = lock_parent(path)?;
     let original = match fs::openat(&parent, name, READ, Mode::empty()) {
         Ok(fd) => {
             let file = File::from(fd);
@@ -296,8 +355,7 @@ fn same_file(before: &Metadata, after: &fs::Stat) -> bool {
 }
 
 pub fn remove_file(path: &Path) -> io::Result<()> {
-    let (parent, name) = parent_and_name(path)?;
-    fs::flock(&parent, FlockOperation::LockExclusive)?;
+    let (parent, name) = lock_parent(path)?;
     let source = File::from(fs::openat(&parent, name, READ, Mode::empty())?);
     let metadata = source.metadata()?;
     if !metadata.is_file() {
@@ -309,5 +367,27 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
 }
 
 pub fn lease_file(path: &Path) -> io::Result<File> {
-    open_directory(path).map(File::from)
+    lockable_directory(open_directory(path, false)?, path).map(File::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_parent_trust_is_limited_to_system_ancestors() {
+        for path in ["/data", "/data/data"] {
+            let path = Path::new(path);
+            assert!(trusted_android_parent(path, 1000, 1000, 0o771));
+            assert!(!trusted_android_parent(path, 1000, 1000, 0o773));
+            assert!(!trusted_android_parent(path, 1000, 2000, 0o771));
+            assert!(!trusted_android_parent(path, 10001, 1000, 0o771));
+        }
+        assert!(!trusted_android_parent(
+            Path::new("/data/data/com.termux"),
+            1000,
+            1000,
+            0o771
+        ));
+    }
 }
