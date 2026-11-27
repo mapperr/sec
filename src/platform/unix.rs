@@ -3,7 +3,7 @@ use std::{
     fs::{File, Metadata},
     io,
     os::unix::fs::MetadataExt,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::Context;
@@ -23,23 +23,53 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+fn directory_error(error: rustix::io::Errno, context: String) -> io::Error {
+    let cause = io::Error::from(error);
+    let kind = cause.kind();
+    let error = anyhow::Error::new(cause).context(context);
+    io::Error::new(kind, error.into_boxed_dyn_error())
+}
+
+fn open_root_directory() -> io::Result<OwnedFd> {
+    fs::open("/", DIRECTORY, Mode::empty())
+        .map_err(|error| directory_error(error, "open directory \"/\" for reading".into()))
+}
+
+fn open_child_directory(parent: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
+    fs::openat(parent, name, DIRECTORY, Mode::empty())
+        .map_err(|error| directory_error(error, format!("open directory {path:?} for reading")))
+}
+
+fn check_directory(directory: &OwnedFd, path: &Path) -> io::Result<()> {
+    let info = fs::fstat(directory)
+        .map_err(|error| directory_error(error, format!("inspect directory {path:?}")))?;
+    let owner = rustix::process::geteuid().as_raw();
+    if (info.st_uid != 0 && info.st_uid != owner)
+        || (info.st_mode & 0o022 != 0 && info.st_mode & 0o1000 == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "directory {path:?} has owner UID {} and mode {:04o}. The owner must be root or the current user (UID {owner}), and group- or other-writable directories require the sticky bit",
+                info.st_uid,
+                info.st_mode & 0o7777
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn open_directory(path: &Path) -> io::Result<OwnedFd> {
     let path = std::path::absolute(path)?;
-    let mut directory = fs::open("/", DIRECTORY, Mode::empty())?;
+    let mut directory = open_root_directory()?;
+    let mut prefix = PathBuf::from("/");
     for part in path.components() {
         match part {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
-                directory = fs::openat(&directory, name, DIRECTORY, Mode::empty())?;
-                let info = fs::fstat(&directory)?;
-                let owner = rustix::process::geteuid().as_raw();
-                if (info.st_uid != 0 && info.st_uid != owner)
-                    || (info.st_mode & 0o022 != 0 && info.st_mode & 0o1000 == 0)
-                {
-                    return Err(rejected(
-                        "a parent directory must be owned by the current user or root. Shared writable parent directories require the sticky bit",
-                    ));
-                }
+                prefix.push(name);
+                directory = open_child_directory(&directory, name, &prefix)?;
+                check_directory(&directory, &prefix)?;
             }
             _ => return Err(rejected("parent traversal in a managed file path")),
         }
@@ -174,31 +204,30 @@ pub fn private_dir(path: &Path) -> io::Result<File> {
 
 pub fn create_dirs(path: &Path) -> io::Result<()> {
     let path = std::path::absolute(path)?;
-    let mut directory = fs::open("/", DIRECTORY, Mode::empty())?;
+    let mut directory = open_root_directory()?;
+    let mut prefix = PathBuf::from("/");
     for part in path.components() {
         match part {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
-                let next = match fs::openat(&directory, name, DIRECTORY, Mode::empty()) {
+                prefix.push(name);
+                let next = match open_child_directory(&directory, name, &prefix) {
                     Ok(next) => next,
-                    Err(rustix::io::Errno::NOENT) => {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         match fs::mkdirat(&directory, name, Mode::RWXU) {
                             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                            Err(error) => return Err(error.into()),
+                            Err(error) => {
+                                return Err(directory_error(
+                                    error,
+                                    format!("create directory {prefix:?}"),
+                                ));
+                            }
                         }
-                        fs::openat(&directory, name, DIRECTORY, Mode::empty())?
+                        open_child_directory(&directory, name, &prefix)?
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error),
                 };
-                let info = fs::fstat(&next)?;
-                let owner = rustix::process::geteuid().as_raw();
-                if (info.st_uid != 0 && info.st_uid != owner)
-                    || (info.st_mode & 0o022 != 0 && info.st_mode & 0o1000 == 0)
-                {
-                    return Err(rejected(
-                        "managed directories must be owned by the current user or root. Shared writable directories require the sticky bit",
-                    ));
-                }
+                check_directory(&next, &prefix)?;
                 directory = next;
             }
             _ => return Err(rejected("parent traversal in a managed file path")),

@@ -255,6 +255,54 @@ mod unix {
     }
 
     #[test]
+    fn opening_store_entries_and_identities_reports_the_rejected_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let ancestor = root.join("ancestor");
+        let store = ancestor.join("store");
+        fs::create_dir_all(store.join("secrets")).unwrap();
+        let key = store.join("identity");
+        write_key(&key, &x25519::Identity::generate());
+        let entry = store.join("secrets/fixture.age");
+        fs::write(&entry, b"synthetic ciphertext fixture").unwrap();
+
+        for (mode, reason) in [(0o100, "for reading"), (0o777, "mode 0777")] {
+            fs::set_permissions(&ancestor, fs::Permissions::from_mode(mode)).unwrap();
+            let can_open_files = fs::File::open(&key).is_ok() && fs::File::open(&entry).is_ok();
+            let can_list_ancestor = fs::read_dir(&ancestor).is_ok();
+            let identity = command(&root)
+                .arg("identity")
+                .env("SEC_IDENTITY", &key)
+                .output();
+            let entry = command(&root)
+                .args(["store", "get", "fixture"])
+                .env("SEC_STORE_DIR", &store)
+                .env("SEC_IDENTITY", &key)
+                .output();
+            fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(can_open_files, "the fixtures must remain directly readable");
+            // A privileged test runner can open even an execute-only directory.
+            if mode == 0o100 && can_list_ancestor {
+                continue;
+            }
+            for result in [identity.unwrap(), entry.unwrap()] {
+                assert!(!result.status.success());
+                assert!(result.stdout.is_empty());
+                let error = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    error.contains(&format!("directory {ancestor:?}")),
+                    "{error}"
+                );
+                assert!(error.contains(reason), "{error}");
+                if mode == 0o100 {
+                    assert!(error.contains("os error 13"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn replaces_in_place_only_after_success_with_private_permissions() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

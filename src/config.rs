@@ -50,10 +50,10 @@ fn bounded(mut reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 fn configured_file(
-    path: &Path,
+    file: std::io::Result<std::fs::File>,
     source: impl std::fmt::Display,
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    match platform::open_read(path) {
+    match file {
         Ok(file) => Ok(Some(
             bounded(file).with_context(|| format!("read {source}"))?,
         )),
@@ -72,7 +72,7 @@ fn add_identity(result: &mut Vec<PathBuf>, path: PathBuf, required: bool) -> Res
         Ok(_) => {}
         Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) if looks_like_key => {
-            return Err(error).context("the configured identity looks like an inline key. Supply the path to a file containing the private identity");
+            return Err(std::io::Error::from(error.kind())).context("the configured identity looks like an inline key. Supply the path to a file containing the private identity");
         }
         Err(error) => {
             return Err(error).with_context(|| format!("open private identity file {path:?}"));
@@ -85,7 +85,7 @@ pub fn identity_paths() -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     if let Some(identity) = setting("SEC_IDENTITY") {
         add_identity(&mut result, identity, true)
-            .context("use the identity selected by SEC_IDENTITY. Check that it points to a readable private key file")?;
+            .context("resolve the private identity selected by SEC_IDENTITY")?;
     }
     let config = config_dir();
     if let Some(config) = &config {
@@ -100,7 +100,10 @@ pub fn identity_paths() -> Result<Vec<PathBuf>> {
     }
     if let Some(config) = config {
         let file = config.join("identities");
-        if let Some(list) = configured_file(&file, format_args!("identity list {file:?}"))? {
+        if let Some(list) = configured_file(
+            platform::open_read(&file),
+            format_args!("identity list {file:?}"),
+        )? {
             let list = crate::common::utf8(&list)
                 .with_context(|| format!("parse identity list {file:?}"))?;
             for (number, line) in list.lines().map(str::trim).enumerate() {
@@ -277,7 +280,10 @@ pub fn public_recipients() -> Result<Vec<String>> {
     }
     if let Some(config) = config_dir() {
         let path = config.join("recipient");
-        if let Some(value) = configured_file(&path, format_args!("recipient file {path:?}"))? {
+        if let Some(value) = configured_file(
+            platform::open_read(&path),
+            format_args!("recipient file {path:?}"),
+        )? {
             read_recipient_data(&value, &mut values)
                 .with_context(|| format!("parse recipient file {path:?}"))?;
             return nonempty(values).with_context(|| format!("check recipient file {path:?}"));
@@ -387,10 +393,10 @@ fn recipient_list_file(value: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if value.is_ascii() && value.len() > 255 && !value.contains(['/', '\\']) {
         return Ok(None);
     }
-    configured_file(
-        Path::new(value),
-        "recipient file referenced by SEC_RECIPIENTS",
-    )
+    // This value can be key material rather than a path. Keep it out of file diagnostics.
+    let file =
+        platform::open_read(Path::new(value)).map_err(|error| std::io::Error::from(error.kind()));
+    configured_file(file, "recipient file referenced by SEC_RECIPIENTS")
 }
 
 pub fn recipients() -> Result<Vec<String>> {
@@ -398,7 +404,7 @@ pub fn recipients() -> Result<Vec<String>> {
     let mut explicit = false;
     if let Some(path) = setting("SEC_RECIPIENTS_FILE") {
         explicit = true;
-        let entries = configured_file(&path, format_args!("SEC_RECIPIENTS_FILE at {path:?}"))?
+        let entries = configured_file(platform::open_read(&path), format_args!("SEC_RECIPIENTS_FILE at {path:?}"))?
             .with_context(|| format!("SEC_RECIPIENTS_FILE points to missing file {path:?}. Set it to an existing public recipient list"))?;
         read_recipient_data(&entries, &mut values)
             .with_context(|| format!("parse SEC_RECIPIENTS_FILE at {path:?}"))?;
