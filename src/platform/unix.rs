@@ -26,6 +26,7 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+const TERMUX_FILES: &str = "/data/data/com.termux/files";
 
 fn directory_error(error: rustix::io::Errno, context: String) -> io::Error {
     let cause = io::Error::from(error);
@@ -57,17 +58,24 @@ fn android_system_present(root: &OwnedFd) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn termux_path(root: &OwnedFd, path: &Path, uid: u32) -> bool {
-    path.starts_with("/data/data/com.termux/files")
+    path.starts_with(TERMUX_FILES)
         && (10000..=19999).contains(&(uid % 100000))
         && (cfg!(target_os = "android") || android_system_present(root))
 }
 
-fn trusted_android_parent(path: &Path, uid: u32, gid: u32, mode: u32) -> bool {
+fn trusted_android_parent(path: &Path, uid: u32, gid: u32, mode: u32, app_uid: u32) -> bool {
+    if mode & 0o002 != 0 {
+        return false;
+    }
+    if path == Path::new(TERMUX_FILES) {
+        // Android creates Context.getFilesDir() with mode 0771. The app's
+        // own group can write there within the same Android sandbox.
+        return uid == app_uid && gid == app_uid;
+    }
     // Android init and vold manage these two ancestors as AID_SYSTEM.
     const AID_SYSTEM: u32 = 1000;
     (path == Path::new("/data") || path == Path::new("/data/data"))
         && matches!(uid, 0 | AID_SYSTEM)
-        && mode & 0o002 == 0
         && (mode & 0o020 == 0 || matches!(gid, 0 | AID_SYSTEM))
 }
 
@@ -80,12 +88,21 @@ fn check_directory(directory: &OwnedFd, path: &Path, owner: u32, termux: bool) -
     #[allow(clippy::unnecessary_cast)]
     let mode = info.st_mode as u32;
     if !(trusted_owner && trusted_mode
-        || termux && trusted_android_parent(path, info.st_uid, info.st_gid, mode))
+        || termux && trusted_android_parent(path, info.st_uid, info.st_gid, mode, owner))
     {
+        let expected = if termux && path == Path::new(TERMUX_FILES) {
+            format!(
+                "The Termux files directory may use group write without the sticky bit when both owner UID and group GID are {owner} and others lack write permission"
+            )
+        } else {
+            format!(
+                "The owner must be root or the current user (UID {owner}), and group- or other-writable directories require the sticky bit"
+            )
+        };
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "directory {path:?} has owner UID {}, group GID {}, and mode {:04o}. The owner must be root or the current user (UID {owner}), and group- or other-writable directories require the sticky bit",
+                "directory {path:?} has owner UID {}, group GID {}, and mode {:04o}. {expected}",
                 info.st_uid,
                 info.st_gid,
                 info.st_mode & 0o7777
@@ -378,16 +395,40 @@ mod tests {
     fn android_parent_trust_is_limited_to_system_ancestors() {
         for path in ["/data", "/data/data"] {
             let path = Path::new(path);
-            assert!(trusted_android_parent(path, 1000, 1000, 0o771));
-            assert!(!trusted_android_parent(path, 1000, 1000, 0o773));
-            assert!(!trusted_android_parent(path, 1000, 2000, 0o771));
-            assert!(!trusted_android_parent(path, 10001, 1000, 0o771));
+            assert!(trusted_android_parent(path, 1000, 1000, 0o771, 10339));
+            assert!(!trusted_android_parent(path, 1000, 1000, 0o773, 10339));
+            assert!(!trusted_android_parent(path, 1000, 2000, 0o771, 10339));
+            assert!(!trusted_android_parent(path, 10001, 1000, 0o771, 10339));
         }
         assert!(!trusted_android_parent(
             Path::new("/data/data/com.termux"),
             1000,
             1000,
-            0o771
+            0o771,
+            10339,
+        ));
+    }
+
+    #[test]
+    fn termux_files_allows_the_apps_own_group_to_write() {
+        let path = Path::new(TERMUX_FILES);
+        let app_uid = 10339;
+        assert!(trusted_android_parent(
+            path, app_uid, app_uid, 0o771, app_uid
+        ));
+        assert!(!trusted_android_parent(path, app_uid, 2000, 0o771, app_uid));
+        assert!(!trusted_android_parent(
+            path, 10340, app_uid, 0o771, app_uid
+        ));
+        assert!(!trusted_android_parent(
+            path, app_uid, app_uid, 0o773, app_uid
+        ));
+        assert!(!trusted_android_parent(
+            &path.join("home"),
+            app_uid,
+            app_uid,
+            0o771,
+            app_uid
         ));
     }
 }
