@@ -150,6 +150,7 @@ pub struct Decryption {
     pub paths: Vec<PathBuf>,
     pub identities: Vec<Box<dyn Identity + Send + Sync>>,
     pub external: bool,
+    pub buffered: bool,
 }
 
 fn legacy_identity(data: &[u8]) -> bool {
@@ -159,6 +160,20 @@ fn legacy_identity(data: &[u8]) -> bool {
         || data.starts_with(b"-----BEGIN RSA PRIVATE KEY-----")
         || data.starts_with(b"-----BEGIN PRIVATE KEY-----")
         || data.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
+}
+
+fn native_ssh_identity(data: &[u8]) -> Option<age::ssh::Identity> {
+    if !data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
+        return None;
+    }
+    let identity = age::ssh::Identity::from_buffer(data, None).ok()?;
+    if let age::ssh::Identity::Unencrypted(_) = &identity
+        && let Ok(age::ssh::Recipient::SshEd25519(..)) =
+            age::ssh::Recipient::try_from(identity.clone())
+    {
+        return Some(identity);
+    }
+    None
 }
 
 fn allowed_plugin(plugin: &str) -> Result<()> {
@@ -235,18 +250,25 @@ impl age::Callbacks for TerminalCallbacks {
 
 pub fn decryption() -> Result<Decryption> {
     let paths = identity_paths()?;
-    let mut identities = Vec::new();
+    let mut identities: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
     let mut external = false;
+    let mut buffered = false;
     for path in &paths {
         let data = identity_data(path)?;
         if legacy_identity(&data) {
-            external = true;
-            continue;
+            // Keep the bounded, complete-before-output behavior for SSH and protected keys.
+            buffered = true;
+            if let Some(identity) = native_ssh_identity(&data) {
+                identities.push(Box::new(identity));
+            } else {
+                external = true;
+            }
+        } else {
+            identities.extend(
+                parse_identity(path, &data)?.into_identities()
+                    .map_err(|_| anyhow!("cannot load age identities from {path:?}. Check any required age plugin is installed and available on PATH"))?,
+            );
         }
-        identities.extend(
-            parse_identity(path, &data)?.into_identities()
-                .map_err(|_| anyhow!("cannot load age identities from {path:?}. Check any required age plugin is installed and available on PATH"))?,
-        );
     }
     anyhow::ensure!(
         external || !identities.is_empty(),
@@ -256,6 +278,7 @@ pub fn decryption() -> Result<Decryption> {
         paths,
         identities,
         external,
+        buffered,
     })
 }
 
@@ -332,6 +355,20 @@ fn nonempty(values: Vec<String>) -> Result<Vec<String>> {
 }
 
 pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
+    let mut fields = value.split_ascii_whitespace();
+    if fields.next() == Some("ssh-ed25519") {
+        let invalid =
+            "invalid ssh-ed25519 public recipient. Supply the complete OpenSSH public key line";
+        // An SSH Ed25519 public key encodes a 51-byte blob in 68 Base64 characters.
+        let key = fields
+            .next()
+            .filter(|key| key.len() == 68)
+            .context(invalid)?;
+        let recipient = format!("ssh-ed25519 {key}")
+            .parse::<age::ssh::Recipient>()
+            .map_err(|_| anyhow!("{invalid}"))?;
+        return Ok(Box::new(recipient));
+    }
     if let Ok(recipient) = value.parse::<age::x25519::Recipient>() {
         return Ok(Box::new(recipient));
     }

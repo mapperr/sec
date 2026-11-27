@@ -25,7 +25,7 @@ On Unix, run `just build` followed by `just link` to create `$HOME/bin/sec` as a
 
 ### Optional integrations
 
-- SSH recipients and passphrase-encrypted identities use Go `age` 1.2.1 or newer. Deriving an SSH recipient from a private key uses `ssh-keygen`. Install any hardware plugins you need and list their names in `SEC_AGE_PLUGINS`.
+- `ssh-ed25519` recipients and unencrypted OpenSSH Ed25519 private keys use the built-in age library. Deriving an SSH recipient from a private key uses `ssh-keygen`. RSA and passphrase-encrypted identities use Go `age` 1.2.1 or newer when needed. Install any hardware plugins you need and list their names in `SEC_AGE_PLUGINS`.
 - Git filters and Git-backed stores use Git. SSH transport and signature operations use OpenSSH.
 - `sec store fzf` uses `fzf` and the available clipboard and desktop integrations. It reads `FZF_DEFAULT_OPTS` and `FZF_DEFAULT_OPTS_FILE`. On Unix, Ctrl-/ toggles an in-menu preview, Ctrl-V opens the pager, and the built-in bindings use `/bin/sh`. On Windows, Ctrl-/ and Ctrl-V open the pager. Explicit shell callbacks such as `SEC_STORE_FZF_CLIP_CMD` and `SEC_STORE_OTP_CMD` use the system shell.
 

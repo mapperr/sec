@@ -9,7 +9,7 @@ repository = "https://git.sr.ht/~mapperr/sec"
 publish = false
 
 [dependencies]
-age = { version = "0.12.1", features = ["armor", "plugin"] }
+age = { version = "0.12.1", features = ["armor", "plugin", "ssh"] }
 anyhow = "1"
 base64 = "0.22"
 data-encoding = "2"

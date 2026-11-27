@@ -147,13 +147,46 @@ class SecTests(unittest.TestCase):
     def test_ssh_age_compatibility(self):
         key = self.root / "ssh"
         self.command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
-        settings = {"SEC_IDENTITY": str(key), "SEC_ARMOR": "1"}
         public = key.with_suffix(".pub").read_text().split()[:2]
-        self.assertEqual(self.command("sec", "recipient", env=settings).decode().split()[:2], public)
         plaintext = b"ssh compatibility fixture\0\n"
+        go_ciphertext = self.command("age", "-r", " ".join(public), data=plaintext)
+
+        # Include a legacy identity to exercise the fallback with a mixed identity list.
+        rsa = self.root / "rsa"
+        self.command("ssh-keygen", "-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", str(rsa))
+        rsa_ciphertext = self.command("age", "-R", str(rsa.with_suffix(".pub")), data=plaintext)
+        config = self.root / "sec-config"
+        config.mkdir()
+        (config / "identities").write_text(f"{rsa}\n")
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        fake_age = fake_bin / "age"
+        fake_age.write_text("#!/bin/sh\nprintf '%s\\n' '(devel)'\n")
+        fake_age.chmod(0o700)
+        store = self.root / "sec"
+        settings = {
+            "SEC_IDENTITY": str(key), "SEC_CONFIG_DIR": str(config), "SEC_ARMOR": "1",
+            "SEC_STORE_DIR": str(store), "XDG_DATA_HOME": str(self.root),
+            "PATH": f"{fake_bin}:{self.env['PATH']}",
+        }
+        self.assertEqual(self.command("sec", "recipient", env=settings).decode().split()[:2], public)
         armored = self.command("sec", "e", env=settings, data=plaintext)
         self.assertTrue(armored.startswith(b"-----BEGIN AGE ENCRYPTED FILE-----"))
-        self.assertEqual(self.command("sec", "d", env=settings, data=armored), plaintext)
+        self.assertEqual(self.command("age", "-d", "-i", str(key), data=armored), plaintext)
+        self.assertEqual(self.command("sec", "d", env=settings, data=go_ciphertext), plaintext)
+        self.command("sec", "store", "init", env=settings)
+        (store / "secrets/go.age").write_bytes(go_ciphertext)
+        self.command("sec", "store", "check", "--strict", "--decrypt", env=settings)
+        self.assertEqual(self.command("sec", "store", "get", "go", env=settings), plaintext)
+
+        fallback = dict(settings, PATH=self.env["PATH"])
+        self.assertEqual(self.command("sec", "d", env=fallback, data=rsa_ciphertext), plaintext)
+        refused = subprocess.run(["sec", "d"], env=dict(self.env, **settings), cwd=self.repo,
+                                 input=rsa_ciphertext, capture_output=True, timeout=25)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, b"")
+        self.assertIn(b"reports (devel)", refused.stderr)
+        self.assertIn(b"1.2.1 or newer", refused.stderr)
 
     def test_git_rekey_requires_an_active_filter(self):
         self.command("git", "init", "-q")

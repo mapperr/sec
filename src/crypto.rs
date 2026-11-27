@@ -99,15 +99,30 @@ pub fn decrypt(
 }
 
 pub fn decrypt_data(cipher: &[u8], maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let decryption = crate::config::decryption()?;
-    if decryption.external {
-        return Ok(Zeroizing::new(external_decrypt(
-            cipher.to_vec(),
-            &decryption.paths,
-            maximum,
-        )?));
-    }
-    let plaintext = decrypt_payload(cipher, &decryption.identities)?;
+    decrypt_bounded(cipher, &crate::config::decryption()?, maximum)
+}
+
+fn decrypt_bounded(
+    cipher: &[u8],
+    selection: &crate::config::Decryption,
+    maximum: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let plaintext = match decrypt_payload(cipher, &selection.identities) {
+        Err(error)
+            if selection.external
+                && matches!(
+                    error.downcast_ref::<DecryptError>(),
+                    Some(DecryptError::NoMatchingKeys)
+                ) =>
+        {
+            return Ok(Zeroizing::new(external_decrypt(
+                cipher.to_vec(),
+                &selection.paths,
+                maximum,
+            )?));
+        }
+        result => result?,
+    };
     let mut result = Zeroizing::new(Vec::new());
     plaintext
         .take(maximum as u64 + 1)
@@ -153,16 +168,20 @@ pub fn validate_cipher(bytes: &[u8]) -> Result<()> {
 fn external() -> Result<(std::process::Command, tempfile::TempDir)> {
     use crate::common as c;
     use std::{env, process::Command};
-    let program = which::which("age").context("SSH keys and passphrase-encrypted identity files require Go age 1.2.1 or newer. Install it and make `age` available on PATH")?;
+    let program = which::which("age").context("this key or identity format requires Go age 1.2.1 or newer. Install a released version and make `age` available on PATH")?;
     let version = c::run(Command::new(&program).arg("--version"), None, 256)
         .context("check the Go age version with `age --version`")?;
-    let digits = c::utf8(&version)?
-        .trim()
+    let version = c::utf8(&version)?.trim();
+    anyhow::ensure!(
+        version != "(devel)",
+        "Go age at {program:?} reports (devel). Select a released Go age 1.2.1 or newer on PATH for this key or identity format"
+    );
+    let digits = version
         .trim_start_matches('v')
         .split('.')
         .map(str::parse::<u32>)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .context("could not read the version from `age --version`. Check that PATH selects the Go age executable")?;
+        .with_context(|| format!("Go age at {program:?} must report a numeric release with `age --version`. Select Go age 1.2.1 or newer on PATH"))?;
     anyhow::ensure!(
         matches!(digits.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (1,2,1)),
         "the selected age executable {program:?} must report Go age 1.2.1 or newer. Check `age --version` and PATH"
@@ -224,11 +243,30 @@ pub fn encrypt_to(
     legacy: Option<&std::path::Path>,
     armor: bool,
 ) -> Result<()> {
-    if legacy.is_none() && !keys.iter().any(|key| crate::config::ssh_recipient(key)) {
+    let uses_rsa = keys
+        .iter()
+        .any(|key| key.split_ascii_whitespace().next() == Some("ssh-rsa"));
+    if legacy.is_none() && !uses_rsa {
         let parsed = keys
             .iter()
             .map(|key| crate::config::parse_recipient(key))
             .collect::<Result<Vec<_>>>()?;
+        if keys.iter().any(|key| crate::config::ssh_recipient(key)) {
+            let plaintext = Zeroizing::new(
+                crate::common::bounded(input, crate::common::SECRET)
+                    .context("read plaintext for SSH recipient encryption")?,
+            );
+            let mut encrypted = Vec::new();
+            encrypt(plaintext.as_slice(), &mut encrypted, &parsed, armor)?;
+            anyhow::ensure!(
+                encrypted.len() <= crate::common::CIPHER,
+                "SSH ciphertext exceeds the limit of {} bytes",
+                crate::common::CIPHER
+            );
+            return output
+                .write_all(&encrypted)
+                .context("write encrypted output");
+        }
         return encrypt(input, output, &parsed, armor);
     }
     let (mut command, helpers) = external()?;
@@ -269,14 +307,10 @@ pub fn decrypt_from(
     mut output: impl Write,
     selection: &crate::config::Decryption,
 ) -> Result<()> {
-    if selection.external {
+    if selection.buffered {
         let input = crate::common::bounded(input, crate::common::CIPHER)
-            .context("read ciphertext for Go age")?;
-        let plaintext = Zeroizing::new(external_decrypt(
-            input,
-            &selection.paths,
-            crate::common::SECRET,
-        )?);
+            .context("read ciphertext for decryption with compatibility identities")?;
+        let plaintext = decrypt_bounded(&input, selection, crate::common::SECRET)?;
         output
             .write_all(&plaintext)
             .context("write decrypted output")?;
