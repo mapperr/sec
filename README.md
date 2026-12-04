@@ -2,7 +2,7 @@
 
 `sec` manages age-encrypted secrets with a single Rust executable for Linux, macOS and Windows. It provides automatic identity discovery, private in-place file operations, Git filters, personal and shared stores, and temporary secret injection into commands.
 
-Standard age encryption, ASCII armor and TOTP are built in. The executable starts without a Python or shell runtime. The age format is shared with [age](https://github.com/FiloSottile/age).
+Native age encryption, including hybrid post-quantum keys, ASCII armor and TOTP are built in. The executable starts without a Python or shell runtime. The file format is shared with [Go age](https://github.com/FiloSottile/age).
 
 ## Install
 
@@ -25,7 +25,7 @@ On Unix, run `just build` followed by `just link` to create `$HOME/bin/sec` as a
 
 ### Optional integrations
 
-- `ssh-ed25519` recipients and unencrypted OpenSSH Ed25519 private keys use the built-in age library. Deriving an SSH recipient from a private key uses `ssh-keygen`. RSA and passphrase-encrypted identities use Go `age` 1.2.1 or newer when needed. Install any hardware plugins you need and list their names in `SEC_AGE_PLUGINS`.
+- `ssh-ed25519` recipients and unencrypted OpenSSH Ed25519 private keys use the built-in age library. Deriving an SSH recipient from a private key uses `ssh-keygen`. RSA and passphrase-encrypted identities use Go `age` 1.2.1 or newer when needed. Use Go `age` 1.3.0 or newer for passphrase-encrypted post-quantum identities. Install any hardware plugins you need and list their names in `SEC_AGE_PLUGINS`. Tagged recipients (`age1tag1…` and `age1tagpq1…`) use version 2 stanzas for new ciphertext. Update their plugins so they can decrypt those stanzas. [age 0.13.0 release notes](https://github.com/str4d/rage/releases/tag/v0.13.0)
 - Git filters and Git-backed stores use Git. SSH transport and signature operations use OpenSSH.
 - `sec store fzf` uses `fzf` and the available clipboard and desktop integrations. It reads `FZF_DEFAULT_OPTS` and `FZF_DEFAULT_OPTS_FILE`. On Unix, Ctrl-/ toggles an in-menu preview, Ctrl-V opens the pager, and the built-in bindings use `/bin/sh`. On Windows, Ctrl-/ and Ctrl-V open the pager. Explicit shell callbacks such as `SEC_STORE_FZF_CLIP_CMD` and `SEC_STORE_OTP_CMD` use the system shell.
 
@@ -84,6 +84,18 @@ SEC_RECIPIENTS_FILE=./team.recipients sec e < secret.txt > secret.age
 ```
 
 An explicit recipient list is authoritative: **your own recipient is not added automatically**. Keep private identities out of the repository; public recipient files may be committed. `SEC_ARMOR=1` requests ASCII-armored output; the default is binary.
+
+#### Post-quantum keys
+
+For new keys, use the native ML-KEM-768 + X25519 hybrid format. Go `age-keygen` 1.3.0 or newer can generate a key with `-pq`, and 1.4.0 makes this the default. [Go age 1.4.0 release notes](https://github.com/FiloSottile/age/releases/tag/v1.4.0)
+
+```sh
+age-keygen -pq -o /path/to/private/identity-pq
+export SEC_IDENTITY=/path/to/private/identity-pq
+sec recipient
+```
+
+`SEC_IDENTITY` points to the file containing the `AGE-SECRET-KEY-PQ-1…` identity. `sec recipient` prints the `age1pq1…` public key for use in recipient settings, Git, and store policies. Keep each encryption recipient list entirely post-quantum or entirely classic. During migration, keep earlier private identities available for decryption in separate files listed in `identities`. To migrate shared ciphertext, replace the classic recipients in the policy, approve the new policy, then run `sec store rekey` or `sec git rekey` as appropriate.
 
 ## Git integration
 

@@ -109,7 +109,7 @@ fn decrypt_bounded(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let plaintext = match decrypt_payload(cipher, &selection.identities) {
         Err(error)
-            if selection.external
+            if !selection.external_paths.is_empty()
                 && matches!(
                     error.downcast_ref::<DecryptError>(),
                     Some(DecryptError::NoMatchingKeys)
@@ -117,7 +117,7 @@ fn decrypt_bounded(
         {
             return Ok(Zeroizing::new(external_decrypt(
                 cipher.to_vec(),
-                &selection.paths,
+                &selection.external_paths,
                 maximum,
             )?));
         }
@@ -246,6 +246,13 @@ pub fn encrypt_to(
     let uses_rsa = keys
         .iter()
         .any(|key| key.split_ascii_whitespace().next() == Some("ssh-rsa"));
+    anyhow::ensure!(
+        !uses_rsa
+            || !keys
+                .iter()
+                .any(|key| matches!(key.rsplit_once('1'), Some(("age1pq" | "age1tagpq", _)))),
+        "age encryption cannot combine post-quantum recipients with ssh-rsa recipients"
+    );
     if legacy.is_none() && !uses_rsa {
         let parsed = keys
             .iter()

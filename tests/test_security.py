@@ -144,6 +144,19 @@ class SecTests(unittest.TestCase):
                     "policy": policy_digest}) + b"\n",
         )
 
+    def test_native_age_interoperability(self):
+        identity = self.env["SEC_IDENTITY"]
+        public = self.command("age-keygen", "-y", identity).strip()
+        self.assertEqual(self.recipient, public)
+        plaintext = b"native age interoperability fixture\0\n"
+
+        binary = self.command("age", "-r", public.decode(), data=plaintext)
+        self.assertEqual(self.command("sec", "d", data=binary), plaintext)
+
+        armored = self.command("sec", "e", data=plaintext, env={"SEC_ARMOR": "1"})
+        self.assertTrue(armored.startswith(b"-----BEGIN AGE ENCRYPTED FILE-----"))
+        self.assertEqual(self.command("age", "-d", "-i", identity, data=armored), plaintext)
+
     def test_ssh_age_compatibility(self):
         key = self.root / "ssh"
         self.command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))

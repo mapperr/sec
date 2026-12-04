@@ -147,9 +147,8 @@ fn identity_data(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub struct Decryption {
-    pub paths: Vec<PathBuf>,
     pub identities: Vec<Box<dyn Identity + Send + Sync>>,
-    pub external: bool,
+    pub external_paths: Vec<PathBuf>,
     pub buffered: bool,
 }
 
@@ -162,6 +161,7 @@ fn legacy_identity(data: &[u8]) -> bool {
         || data.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
 }
 
+#[allow(deprecated)] // Detect existing Ed25519 keys using their public key type.
 fn native_ssh_identity(data: &[u8]) -> Option<age::ssh::Identity> {
     if !data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
         return None;
@@ -249,35 +249,33 @@ impl age::Callbacks for TerminalCallbacks {
 }
 
 pub fn decryption() -> Result<Decryption> {
-    let paths = identity_paths()?;
     let mut identities: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
-    let mut external = false;
+    let mut external_paths = Vec::new();
     let mut buffered = false;
-    for path in &paths {
-        let data = identity_data(path)?;
+    for path in identity_paths()? {
+        let data = identity_data(&path)?;
         if legacy_identity(&data) {
             // Keep the bounded, complete-before-output behavior for SSH and protected keys.
             buffered = true;
             if let Some(identity) = native_ssh_identity(&data) {
                 identities.push(Box::new(identity));
             } else {
-                external = true;
+                external_paths.push(path);
             }
         } else {
             identities.extend(
-                parse_identity(path, &data)?.into_identities()
+                parse_identity(&path, &data)?.into_identities()
                     .map_err(|_| anyhow!("cannot load age identities from {path:?}. Check any required age plugin is installed and available on PATH"))?,
             );
         }
     }
     anyhow::ensure!(
-        external || !identities.is_empty(),
+        !external_paths.is_empty() || !identities.is_empty(),
         "configured identity files contain no private identities. Run `sec identity --all` to find the files and check their contents locally"
     );
     Ok(Decryption {
-        paths,
         identities,
-        external,
+        external_paths,
         buffered,
     })
 }
@@ -354,6 +352,13 @@ fn nonempty(values: Vec<String>) -> Result<Vec<String>> {
     Ok(values)
 }
 
+fn parse_plugin_recipient(value: &str) -> Option<age::plugin::Recipient> {
+    let recipient = value.parse::<age::plugin::Recipient>().ok()?;
+    // The native PQ prefix is reserved even when the key is malformed.
+    (recipient.plugin() != "pq").then_some(recipient)
+}
+
+#[allow(deprecated)] // Existing classic and SSH recipients remain supported.
 pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
     let mut fields = value.split_ascii_whitespace();
     if fields.next() == Some("ssh-ed25519") {
@@ -369,6 +374,9 @@ pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
             .map_err(|_| anyhow!("{invalid}"))?;
         return Ok(Box::new(recipient));
     }
+    if let Ok(recipient) = value.parse::<age::pq::Recipient>() {
+        return Ok(Box::new(recipient));
+    }
     if let Ok(recipient) = value.parse::<age::x25519::Recipient>() {
         return Ok(Box::new(recipient));
     }
@@ -378,7 +386,7 @@ pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
     if let Ok(recipient) = value.parse::<age::tagpq::Recipient>() {
         return Ok(Box::new(recipient));
     }
-    if let Ok(recipient) = value.parse::<age::plugin::Recipient>() {
+    if let Some(recipient) = parse_plugin_recipient(value) {
         allowed_plugin(recipient.plugin())?;
         return Ok(Box::new(age::plugin::RecipientPluginV1::new(
             recipient.plugin(),
@@ -417,9 +425,8 @@ pub fn validate_recipient(value: &str) -> Result<()> {
                 && contents.len() > 4 + format.len(),
             "SSH public key data does not match its key type. Copy the complete public key line"
         );
-    } else if let Ok(plugin) = value.parse::<age::plugin::Recipient>() {
-        let _ = plugin; // Parsing a policy never launches a plugin.
-    } else {
+    } else if parse_plugin_recipient(value).is_none() {
+        // Policy validation only parses plugin recipients.
         parse_recipient(value)?;
     }
     Ok(())
@@ -427,7 +434,10 @@ pub fn validate_recipient(value: &str) -> Result<()> {
 
 fn recipient_list_file(value: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     // Long native recipients and comma lists can exceed a filesystem component.
-    if value.is_ascii() && value.len() > 255 && !value.contains(['/', '\\']) {
+    if value
+        .split(['/', '\\'])
+        .any(|component| component.encode_utf16().count() > 255)
+    {
         return Ok(None);
     }
     // This value can be key material rather than a path. Keep it out of file diagnostics.

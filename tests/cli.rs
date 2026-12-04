@@ -1,10 +1,12 @@
+#![allow(deprecated)] // Classic age fixtures exercise backwards compatibility.
+
 use std::{
     io::{Read, Write},
     path::Path,
     process::{Command, Output, Stdio},
 };
 
-use age::{armor::ArmoredReader, x25519};
+use age::{armor::ArmoredReader, pq, secrecy::SecretString, x25519};
 
 fn command(configuration: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sec"));
@@ -120,6 +122,82 @@ fn encrypts_binary_and_armor_without_external_programs() {
 }
 
 #[test]
+fn post_quantum_identities_and_recipient_lists_work_without_external_programs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let identity = pq::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    write_private_test_key(&root.join("identity"), &identity.to_string());
+
+    let public = command(&root).arg("recipient").output().unwrap();
+    ok(&public);
+    assert!(recipient.starts_with("age1pq1"));
+    assert_eq!(String::from_utf8_lossy(&public.stdout).trim(), recipient);
+
+    let plain = b"post-quantum fixture\0\n";
+    let binary = pipe(command(&root).arg("e"), plain);
+    ok(&binary);
+    assert!(
+        binary
+            .stdout
+            .starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 ")
+    );
+    let result = pipe(command(&root).arg("d"), &binary.stdout);
+    ok(&result);
+    assert_eq!(result.stdout, plain);
+
+    let second = pq::Identity::generate();
+    let second_key = root.join("second.identity");
+    write_private_test_key(&second_key, &second.to_string());
+    std::fs::write(
+        root.join("équipe.recipients"),
+        second.to_public().to_string(),
+    )
+    .unwrap();
+
+    let armored = pipe(
+        command(&root)
+            .current_dir(&root)
+            .env("SEC_ARMOR", "1")
+            .env("SEC_RECIPIENTS", format!("./équipe.recipients,{recipient}"))
+            .arg("e"),
+        plain,
+    );
+    ok(&armored);
+    assert!(
+        armored
+            .stdout
+            .starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
+    );
+    for key in [root.join("identity"), second_key] {
+        let result = pipe(
+            command(&root.join("empty-config"))
+                .env("SEC_IDENTITY", key)
+                .arg("d"),
+            &armored.stdout,
+        );
+        ok(&result);
+        assert_eq!(result.stdout, plain);
+    }
+}
+
+#[test]
+fn rejects_mixed_post_quantum_and_classic_recipients() {
+    let temp = tempfile::tempdir().unwrap();
+    let pq = pq::Identity::generate().to_public();
+    let classic = x25519::Identity::generate().to_public();
+    let result = pipe(
+        command(temp.path())
+            .env("SEC_RECIPIENTS", format!("{pq},{classic}"))
+            .arg("e"),
+        b"mixed recipients fixture",
+    );
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("postquantum"));
+}
+
+#[test]
 fn rejects_already_encrypted_input() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -136,17 +214,21 @@ fn rejects_already_encrypted_input() {
 fn recipient_only_prints_valid_public_material() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let output = command(&root)
-        .arg("recipient")
-        .env("SEC_RECIPIENT", "invalid fixture")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("SEC_RECIPIENT"), "{error}");
-    assert!(error.contains("line 1"), "{error}");
-    assert!(!error.contains("invalid fixture"), "{error}");
+    // The PQ fixture has a valid Bech32 checksum but encodes a one-byte key.
+    for recipient in ["invalid fixture", "age1pq1qq74k3kf"] {
+        let output = command(&root)
+            .arg("recipient")
+            .env("SEC_RECIPIENT", recipient)
+            .env("SEC_AGE_PLUGINS", "pq")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("SEC_RECIPIENT"), "{error}");
+        assert!(error.contains("line 1"), "{error}");
+        assert!(!error.contains(recipient), "{error}");
+    }
 }
 
 #[cfg(unix)]
@@ -480,7 +562,7 @@ fn native_store_and_runner_work_without_a_scripting_runtime() {
     let store = root.join("store");
     let key = root.join("identity");
     let identity = x25519::Identity::generate();
-    write_private_test_key(&key, &identity);
+    write_private_test_key(&key, &identity.to_string());
     let settings = [
         ("SEC_STORE_DIR", store.clone().into_os_string()),
         ("SEC_IDENTITY", key.into_os_string()),
@@ -554,7 +636,7 @@ fn native_store_and_runner_work_without_a_scripting_runtime() {
 }
 
 #[cfg(unix)]
-fn write_private_test_key(path: &Path, identity: &x25519::Identity) {
+fn write_private_test_key(path: &Path, key: &SecretString) {
     use age::secrecy::ExposeSecret;
     use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
     let mut file = OpenOptions::new()
@@ -563,13 +645,13 @@ fn write_private_test_key(path: &Path, identity: &x25519::Identity) {
         .mode(0o600)
         .open(path)
         .unwrap();
-    writeln!(file, "{}", identity.to_string().expose_secret()).unwrap();
+    writeln!(file, "{}", key.expose_secret()).unwrap();
 }
 
 #[cfg(windows)]
-fn write_private_test_key(path: &Path, identity: &x25519::Identity) {
+fn write_private_test_key(path: &Path, key: &SecretString) {
     use age::secrecy::ExposeSecret;
-    std::fs::write(path, format!("{}\n", identity.to_string().expose_secret())).unwrap();
+    std::fs::write(path, format!("{}\n", key.expose_secret())).unwrap();
     let account = Command::new("whoami.exe")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
@@ -606,7 +688,7 @@ fn windows_replaces_a_file_inside_a_private_directory() {
     let message = root.join("message");
     let key = root.join("identity");
     let identity = x25519::Identity::generate();
-    write_private_test_key(&key, &identity);
+    write_private_test_key(&key, &identity.to_string());
     std::fs::write(&message, b"Windows fixture").unwrap();
     ok(&command(&root)
         .arg("e")

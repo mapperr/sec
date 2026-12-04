@@ -170,7 +170,9 @@ const SEC: Topic = group(
 input and output. Binary age is the default. Set SEC_ARMOR=1 for ASCII armor.
 
 Set SEC_RECIPIENTS_FILE to use a recipient list or SEC_RECIPIENTS to use
-explicit recipients. By default sec uses your own public recipient.
+explicit recipients. By default sec uses your own public recipient. Native
+post-quantum recipients start with age1pq1. Use only post-quantum or only
+classic recipients for a given ciphertext.
 
 Examples
   sec e ./credentials.env
