@@ -407,21 +407,12 @@ fn encrypt(store: &Store, path: &Path, expected: Option<&[u8]>, data: &[u8]) -> 
         eprintln!("sec store: encrypting {path:?}");
     }
     let policy = encryption_policy(store, path)?;
-    let legacy = if policy.is_empty() {
-        config::legacy_self()?
+    let recipients = if policy.is_empty() {
+        config::self_encryption()?
     } else {
-        None
+        config::Encryption::from_recipients(&recipient_lines(&policy)?)?
     };
-    let values = if policy.is_empty() {
-        if legacy.is_none() {
-            config::public_recipients()?
-        } else {
-            Vec::new()
-        }
-    } else {
-        recipient_lines(&policy)?
-    };
-    let value = crypto::encrypt_keys(data, &values, legacy.as_deref(), c::on("SEC_ARMOR"))
+    let value = crypto::encrypt_keys(data, &recipients, c::on("SEC_ARMOR"))
         .with_context(|| format!("encrypt store entry at {path:?}"))?;
     ensure!(
         encryption_policy(store, path)? == policy,

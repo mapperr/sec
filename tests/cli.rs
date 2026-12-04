@@ -17,6 +17,7 @@ fn command(configuration: &Path) -> Command {
         "SEC_RECIPIENTS",
         "SEC_RECIPIENTS_FILE",
         "SEC_ALLOW_SSH_IDENTITIES",
+        "SEC_NO_WARNINGS",
     ] {
         command.env_remove(name);
     }
@@ -137,6 +138,7 @@ fn post_quantum_identities_and_recipient_lists_work_without_external_programs() 
     let plain = b"post-quantum fixture\0\n";
     let binary = pipe(command(&root).arg("e"), plain);
     ok(&binary);
+    assert!(binary.stderr.is_empty());
     assert!(
         binary
             .stdout
@@ -144,6 +146,7 @@ fn post_quantum_identities_and_recipient_lists_work_without_external_programs() 
     );
     let result = pipe(command(&root).arg("d"), &binary.stdout);
     ok(&result);
+    assert!(result.stderr.is_empty());
     assert_eq!(result.stdout, plain);
 
     let second = pq::Identity::generate();
@@ -178,6 +181,42 @@ fn post_quantum_identities_and_recipient_lists_work_without_external_programs() 
         );
         ok(&result);
         assert_eq!(result.stdout, plain);
+    }
+}
+
+#[test]
+fn classic_age_warning_can_be_silenced_without_hiding_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let identity = x25519::Identity::generate();
+    write_private_test_key(&root.join("identity"), &identity.to_string());
+    let warning = "sec: warning: this file uses classic age recipients";
+    for (setting, warns) in [(None, true), (Some(""), true), (Some("0"), false)] {
+        let execute = |action, input: &[u8]| {
+            let mut child = command(&root);
+            child.arg(action);
+            if let Some(value) = setting {
+                child.env("SEC_NO_WARNINGS", value);
+            }
+            pipe(&mut child, input)
+        };
+        let encrypted = execute("e", b"classic age fixture\n");
+        ok(&encrypted);
+        assert_eq!(
+            String::from_utf8_lossy(&encrypted.stderr).contains(warning),
+            warns
+        );
+        let decrypted = execute("d", &encrypted.stdout);
+        ok(&decrypted);
+        assert_eq!(decrypted.stdout, b"classic age fixture\n");
+        assert_eq!(
+            String::from_utf8_lossy(&decrypted.stderr).contains(warning),
+            warns
+        );
+        let invalid = execute("d", b"invalid ciphertext\n");
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("read age header"));
     }
 }
 

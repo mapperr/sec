@@ -8,6 +8,7 @@ mod platform;
 mod remote;
 mod runner;
 mod security;
+mod ssh;
 mod store;
 mod supervisor;
 
@@ -49,28 +50,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<bool> {
                     "binary ciphertext cannot be written to the terminal. Redirect standard output to a file or set SEC_ARMOR=1 for text output"
                 );
             }
-            let legacy = config::legacy_self().context("select the encryption identity. To encrypt for explicit recipients, set SEC_RECIPIENTS_FILE or SEC_RECIPIENTS")?;
-            let recipients = if legacy.is_none() {
-                config::recipients()?
-            } else {
-                Vec::new()
-            };
+            let recipients = config::encryption()?;
             if args.is_empty() {
                 if common::var("SEC_DEBUG").is_some() {
                     eprintln!("sec: encrypting input stream");
                 }
-                crypto::encrypt_to(
-                    io::stdin().lock(),
-                    io::stdout().lock(),
-                    &recipients,
-                    legacy.as_deref(),
-                    armor,
-                )
-                .context("encrypt standard input")?;
+                crypto::encrypt_to(io::stdin().lock(), io::stdout().lock(), &recipients, armor)
+                    .context("encrypt standard input")?;
             } else {
                 return apply_paths(&args, "encrypt", |path| {
                     platform::transform_in_place(path, |input, output| {
-                        crypto::encrypt_to(input, output, &recipients, legacy.as_deref(), armor)
+                        crypto::encrypt_to(input, output, &recipients, armor)
                     })
                 });
             }

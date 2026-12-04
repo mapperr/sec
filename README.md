@@ -25,7 +25,7 @@ On Unix, run `just build` followed by `just link` to create `$HOME/bin/sec` as a
 
 ### Optional integrations
 
-- `ssh-ed25519` recipients and unencrypted OpenSSH Ed25519 private keys use the built-in age library. Deriving an SSH recipient from a private key uses `ssh-keygen`. RSA and passphrase-encrypted identities use Go `age` 1.2.1 or newer when needed. Use Go `age` 1.3.0 or newer for passphrase-encrypted post-quantum identities. Install any hardware plugins you need and list their names in `SEC_AGE_PLUGINS`. Tagged recipients (`age1tag1…` and `age1tagpq1…`) use version 2 stanzas for new ciphertext. Update their plugins so they can decrypt those stanzas. [age 0.13.0 release notes](https://github.com/str4d/rage/releases/tag/v0.13.0)
+- The built-in age implementation handles SSH RSA and Ed25519 keys, including recipient derivation, and passphrase-protected age identities. SSH RSA recipient keys must be 2048 to 8192 bits. `sec` prompts on the terminal when it needs to unlock a private key. Install any hardware plugins you need and list their names in `SEC_AGE_PLUGINS`. Tagged recipients (`age1tag1…` and `age1tagpq1…`) use version 2 stanzas for new ciphertext. Update their plugins so they can decrypt those stanzas. [age 0.13.0 release notes](https://github.com/str4d/rage/releases/tag/v0.13.0)
 - Git filters and Git-backed stores use Git. SSH transport and signature operations use OpenSSH.
 - `sec store fzf` uses `fzf` and the available clipboard and desktop integrations. It reads `FZF_DEFAULT_OPTS` and `FZF_DEFAULT_OPTS_FILE`. On Unix, Ctrl-/ toggles an in-menu preview, Ctrl-V opens the pager, and the built-in bindings use `/bin/sh`. On Windows, Ctrl-/ and Ctrl-V open the pager. Explicit shell callbacks such as `SEC_STORE_FZF_CLIP_CMD` and `SEC_STORE_OTP_CMD` use the system shell.
 
@@ -96,6 +96,8 @@ sec recipient
 ```
 
 `SEC_IDENTITY` points to the file containing the `AGE-SECRET-KEY-PQ-1…` identity. `sec recipient` prints the `age1pq1…` public key for use in recipient settings, Git, and store policies. Keep each encryption recipient list entirely post-quantum or entirely classic. During migration, keep earlier private identities available for decryption in separate files listed in `identities`. To migrate shared ciphertext, replace the classic recipients in the policy, approve the new policy, then run `sec store rekey` or `sec git rekey` as appropriate.
+
+`sec` warns on standard error when it encrypts or decrypts a file with recognized classic recipients. Set `SEC_NO_WARNINGS` to any nonempty value to silence this warning. An empty value enables it.
 
 ## Git integration
 

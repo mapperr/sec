@@ -1,11 +1,14 @@
 use std::{
     env,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    sync::OnceLock,
 };
 
-use age::{Identity, IdentityFile, Recipient};
+use age::{
+    Callbacks, DecryptError, Decryptor, Identity, IdentityFile, Recipient, armor::ArmoredReader,
+};
+use age_core::format::{FileKey, Stanza};
 use anyhow::{Context, Result, anyhow, bail};
 use zeroize::Zeroizing;
 
@@ -147,33 +150,187 @@ fn identity_data(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub struct Decryption {
-    pub identities: Vec<Box<dyn Identity + Send + Sync>>,
-    pub external_paths: Vec<PathBuf>,
+    pub identities: Identities,
     pub buffered: bool,
 }
 
-fn legacy_identity(data: &[u8]) -> bool {
-    data.starts_with(b"age-encryption.org/v1\n")
-        || data.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
-        || data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----")
-        || data.starts_with(b"-----BEGIN RSA PRIVATE KEY-----")
-        || data.starts_with(b"-----BEGIN PRIVATE KEY-----")
-        || data.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
+pub type Identities = Vec<Box<dyn Identity + Send + Sync>>;
+
+pub struct Encryption {
+    pub recipients: Vec<Box<dyn Recipient + Send>>,
+    pub buffered: bool,
 }
 
-#[allow(deprecated)] // Detect existing Ed25519 keys using their public key type.
-fn native_ssh_identity(data: &[u8]) -> Option<age::ssh::Identity> {
-    if !data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
-        return None;
+impl Encryption {
+    pub fn from_recipients(values: &[String]) -> Result<Self> {
+        let recipients = values
+            .iter()
+            .map(|value| parse_recipient(value))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            recipients,
+            buffered: values.iter().any(|value| ssh_recipient(value)),
+        })
     }
-    let identity = age::ssh::Identity::from_buffer(data, None).ok()?;
-    if let age::ssh::Identity::Unencrypted(_) = &identity
-        && let Ok(age::ssh::Recipient::SshEd25519(..)) =
-            age::ssh::Recipient::try_from(identity.clone())
-    {
-        return Some(identity);
+}
+
+fn ssh_identity(data: &[u8]) -> bool {
+    data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        || data.starts_with(b"-----BEGIN RSA PRIVATE KEY-----")
+        || data.starts_with(b"-----BEGIN PRIVATE KEY-----")
+        || encrypted_pkcs8(data)
+}
+
+fn encrypted_pkcs8(data: &[u8]) -> bool {
+    data.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
+}
+
+fn protected_pem(data: &[u8]) -> bool {
+    encrypted_pkcs8(data)
+        || (data.starts_with(b"-----BEGIN RSA PRIVATE KEY-----")
+            && data
+                .split(|&byte| byte == b'\n')
+                .take_while(|line| !line.trim_ascii().is_empty())
+                .any(|line| line.starts_with(b"DEK-Info:")))
+}
+
+fn parse_ssh_identity(path: &Path, data: &[u8]) -> Result<age::ssh::Identity> {
+    let identity = if data.starts_with(b"-----BEGIN PRIVATE KEY-----") {
+        crate::ssh::pkcs8_identity(data)
+    } else {
+        age::ssh::Identity::from_buffer(data, None).map_err(Into::into)
+    };
+    identity
+        .with_context(|| format!("read SSH identity {path:?}. Use an RSA or Ed25519 private key"))
+}
+
+#[allow(deprecated)] // Existing SSH keys remain supported.
+fn ssh_public(path: &Path, identity: age::ssh::Identity) -> Result<age::ssh::Recipient> {
+    age::ssh::Recipient::try_from(identity)
+        .map_err(|error| anyhow!("cannot derive an SSH recipient from {path:?} ({error:?})"))
+}
+
+#[allow(deprecated)] // Read the public blob used to select a matching SSH stanza.
+fn ssh_stanza(recipient: &age::ssh::Recipient) -> SshStanza {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let (tag, key) = match recipient {
+        age::ssh::Recipient::SshRsa(blob, _) => ("ssh-rsa", blob),
+        age::ssh::Recipient::SshEd25519(blob, _) => ("ssh-ed25519", blob),
+    };
+    SshStanza {
+        tag,
+        fingerprint: STANDARD_NO_PAD.encode(&Sha256::digest(key)[..4]),
+        public: recipient.to_string(),
     }
-    None
+}
+
+struct SshStanza {
+    tag: &'static str,
+    fingerprint: String,
+    public: String,
+}
+
+enum ProtectedKey {
+    Age(Zeroizing<Vec<u8>>),
+    Ssh(age::ssh::EncryptedKey),
+    Pem(Zeroizing<Vec<u8>>),
+    Invalid(anyhow::Error),
+}
+
+struct ProtectedIdentity {
+    path: PathBuf,
+    key: ProtectedKey,
+    ssh_stanza: Option<SshStanza>,
+    unlocked: OnceLock<Result<Identities, DecryptError>>,
+}
+
+impl ProtectedIdentity {
+    fn new(path: PathBuf, key: ProtectedKey, ssh_stanza: Option<SshStanza>) -> Self {
+        Self {
+            path,
+            key,
+            ssh_stanza,
+            unlocked: OnceLock::new(),
+        }
+    }
+
+    fn unlock(&self) -> Result<Identities> {
+        let identity = match &self.key {
+            ProtectedKey::Age(data) => {
+                return load_age_identities(unlock_age_file(&self.path, data)?, &self.path);
+            }
+            ProtectedKey::Ssh(key) => key.decrypt(identity_passphrase(&self.path)?)?.into(),
+            ProtectedKey::Pem(data) => {
+                crate::ssh::encrypted_pem_identity(data, identity_passphrase(&self.path)?)?
+            }
+            ProtectedKey::Invalid(error) => bail!("{error:#}"),
+        };
+        if let Some(expected) = &self.ssh_stanza {
+            anyhow::ensure!(
+                ssh_public(&self.path, identity.clone())?.to_string() == expected.public,
+                "the SSH private key does not match its public key",
+            );
+        }
+        Ok(vec![Box::new(identity)])
+    }
+}
+
+impl Identity for ProtectedIdentity {
+    fn unwrap_stanza(&self, stanza: &Stanza) -> Option<Result<FileKey, DecryptError>> {
+        self.unwrap_stanzas(std::slice::from_ref(stanza))
+    }
+
+    fn unwrap_stanzas(&self, stanzas: &[Stanza]) -> Option<Result<FileKey, DecryptError>> {
+        if let Some(expected) = &self.ssh_stanza
+            && !stanzas.iter().any(|stanza| {
+                stanza.tag == expected.tag && stanza.args.first() == Some(&expected.fingerprint)
+            })
+        {
+            return None;
+        }
+        if let ProtectedKey::Pem(data) = &self.key
+            && !stanzas.iter().any(|stanza| {
+                stanza.tag == "ssh-rsa" || (encrypted_pkcs8(data) && stanza.tag == "ssh-ed25519")
+            })
+        {
+            return None;
+        }
+        match self.unlocked.get_or_init(|| {
+            self.unlock().map_err(|error| {
+                DecryptError::Io(io::Error::other(format!(
+                    "unlock identity {:?}: {error:#}",
+                    self.path
+                )))
+            })
+        }) {
+            Ok(identities) => identities
+                .iter()
+                .find_map(|identity| identity.unwrap_stanzas(stanzas)),
+            Err(error) => Some(Err(error.clone())),
+        }
+    }
+}
+
+fn pem_decryption(path: PathBuf, data: Zeroizing<Vec<u8>>) -> Result<ProtectedIdentity> {
+    let mut public = path.as_os_str().to_os_string();
+    public.push(".pub");
+    let public = PathBuf::from(public);
+    let stanza = configured_file(
+        platform::open_read(&public),
+        format_args!("SSH public key {public:?}"),
+    )?
+    .map(|data| {
+        ssh_public_line(crate::common::utf8(&data)?.trim())
+            .map(|recipient| ssh_stanza(&recipient))
+            .with_context(|| format!("parse the SSH public key {public:?}"))
+    })
+    .transpose()?;
+    Ok(ProtectedIdentity::new(
+        path,
+        ProtectedKey::Pem(data),
+        stanza,
+    ))
 }
 
 fn allowed_plugin(plugin: &str) -> Result<()> {
@@ -204,6 +361,36 @@ fn parse_identity(path: &Path, data: &[u8]) -> Result<IdentityFile<TerminalCallb
     IdentityFile::from_buffer(BufReader::new(data))
         .map(|file| file.with_callbacks(TerminalCallbacks))
         .with_context(|| format!("parse age identity file {path:?}. Check that it contains private age identities and that SEC_IDENTITY points to the correct file"))
+}
+
+fn load_age_identities(file: IdentityFile<TerminalCallbacks>, path: &Path) -> Result<Identities> {
+    file.into_identities()
+        .with_context(|| format!("load age identities from {path:?}"))
+}
+
+fn identity_passphrase(path: &Path) -> Result<age::secrecy::SecretString> {
+    TerminalCallbacks
+        .request_passphrase(&format!("Enter passphrase for identity {path:?}:"))
+        .context("reading an identity passphrase requires an interactive terminal")
+}
+
+fn unlock_age_file(path: &Path, data: &[u8]) -> Result<IdentityFile<TerminalCallbacks>> {
+    let decryptor = Decryptor::new_buffered(ArmoredReader::new(data))
+        .with_context(|| format!("read protected age identity {path:?}"))?;
+    anyhow::ensure!(
+        decryptor.is_scrypt(),
+        "age identity {path:?} must be encrypted with a passphrase"
+    );
+    let identity = age::scrypt::Identity::new(identity_passphrase(path)?);
+    let plaintext = decryptor
+        .decrypt(std::iter::once(&identity as &dyn Identity))
+        .with_context(|| {
+            format!("unlock protected age identity {path:?}. Check the passphrase and key file")
+        })?;
+    parse_identity(
+        path,
+        &bounded(plaintext).with_context(|| format!("read unlocked identity {path:?}"))?,
+    )
 }
 
 #[derive(Clone)]
@@ -249,33 +436,64 @@ impl age::Callbacks for TerminalCallbacks {
 }
 
 pub fn decryption() -> Result<Decryption> {
-    let mut identities: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
-    let mut external_paths = Vec::new();
+    let mut identities = Identities::new();
+    let mut protected = Identities::new();
     let mut buffered = false;
     for path in identity_paths()? {
         let data = identity_data(&path)?;
-        if legacy_identity(&data) {
-            // Keep the bounded, complete-before-output behavior for SSH and protected keys.
+        if crate::crypto::starts_encrypted(&data) {
             buffered = true;
-            if let Some(identity) = native_ssh_identity(&data) {
-                identities.push(Box::new(identity));
-            } else {
-                external_paths.push(path);
+            protected.push(Box::new(ProtectedIdentity::new(
+                path,
+                ProtectedKey::Age(data),
+                None,
+            )));
+        } else if ssh_identity(&data) {
+            buffered = true;
+            if protected_pem(&data) {
+                protected.push(Box::new(pem_decryption(path, data)?));
+                continue;
+            }
+            match parse_ssh_identity(&path, &data) {
+                Ok(identity @ age::ssh::Identity::Unencrypted(_)) => {
+                    identities.push(Box::new(identity))
+                }
+                Ok(age::ssh::Identity::Encrypted(key)) => {
+                    let public = ssh_public(&path, age::ssh::Identity::Encrypted(key.clone()))?;
+                    protected.push(Box::new(ProtectedIdentity::new(
+                        path,
+                        ProtectedKey::Ssh(key),
+                        Some(ssh_stanza(&public)),
+                    )));
+                }
+                Ok(age::ssh::Identity::Unsupported(kind)) => {
+                    let error = anyhow!(
+                        "unsupported SSH identity {path:?} ({kind:?}). Use an RSA or Ed25519 private key"
+                    );
+                    protected.push(Box::new(ProtectedIdentity::new(
+                        path,
+                        ProtectedKey::Invalid(error),
+                        None,
+                    )));
+                }
+                Err(error) => protected.push(Box::new(ProtectedIdentity::new(
+                    path,
+                    ProtectedKey::Invalid(error),
+                    None,
+                ))),
             }
         } else {
-            identities.extend(
-                parse_identity(&path, &data)?.into_identities()
-                    .map_err(|_| anyhow!("cannot load age identities from {path:?}. Check any required age plugin is installed and available on PATH"))?,
-            );
+            identities.extend(load_age_identities(parse_identity(&path, &data)?, &path)?);
         }
     }
+    // Try available identities before requesting a passphrase.
+    identities.extend(protected);
     anyhow::ensure!(
-        !external_paths.is_empty() || !identities.is_empty(),
+        !identities.is_empty(),
         "configured identity files contain no private identities. Run `sec identity --all` to find the files and check their contents locally"
     );
     Ok(Decryption {
         identities,
-        external_paths,
         buffered,
     })
 }
@@ -291,13 +509,13 @@ pub fn read_recipients(data: &str, values: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn public_recipients() -> Result<Vec<String>> {
+fn configured_public_recipients() -> Result<Option<Vec<String>>> {
     let mut values = Vec::new();
     if let Ok(value) = env::var("SEC_RECIPIENT")
         && !value.is_empty()
     {
         read_recipients(&value, &mut values).context("parse SEC_RECIPIENT")?;
-        return nonempty(values).context("check SEC_RECIPIENT");
+        return nonempty(values).map(Some).context("check SEC_RECIPIENT");
     }
     if let Some(config) = config_dir() {
         let path = config.join("recipient");
@@ -307,36 +525,63 @@ pub fn public_recipients() -> Result<Vec<String>> {
         )? {
             read_recipient_data(&value, &mut values)
                 .with_context(|| format!("parse recipient file {path:?}"))?;
-            return nonempty(values).with_context(|| format!("check recipient file {path:?}"));
+            return nonempty(values)
+                .map(Some)
+                .with_context(|| format!("check recipient file {path:?}"));
         }
     }
-    let paths = identity_paths()?;
-    let path = &paths[0];
-    let data = identity_data(path)?;
-    if data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----")
-        || data.starts_with(b"-----BEGIN RSA PRIVATE KEY-----")
-        || data.starts_with(b"-----BEGIN PRIVATE KEY-----")
-        || data.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
-    {
-        let binary =
-            which::which("ssh-keygen").context("deriving a recipient from an SSH key requires ssh-keygen. Install OpenSSH and make ssh-keygen available on PATH")?;
-        let public = crate::common::run(
-            Command::new(binary).args(["-y", "-f"]).arg(path),
-            None,
-            crate::common::CONFIG,
-        )
-        .with_context(|| format!("derive a public SSH recipient from identity {path:?}"))?;
-        read_recipient_data(&public, &mut values)
-            .context("parse the public recipient returned by ssh-keygen")?;
-        return nonempty(values).context("check the public recipient returned by ssh-keygen");
+    Ok(None)
+}
+
+fn identity_public_recipients(path: &Path, data: &[u8]) -> Result<Vec<String>> {
+    if ssh_identity(data) {
+        let identity = if protected_pem(data) {
+            crate::ssh::encrypted_pem_identity(data, identity_passphrase(path)?)
+                .with_context(|| format!("unlock SSH identity {path:?}"))?
+        } else {
+            parse_ssh_identity(path, data)?
+        };
+        return Ok(vec![ssh_public(path, identity)?.to_string()]);
     }
+    let file = if crate::crypto::starts_encrypted(data) {
+        unlock_age_file(path, data)?
+    } else {
+        parse_identity(path, data)?
+    };
     let mut output = Vec::new();
-    parse_identity(path, &data)?
+    file
         .write_recipients_file(&mut output)
         .map_err(|_| anyhow!("cannot derive public recipients from identity {path:?}. Set SEC_RECIPIENT to the corresponding public recipient if you already have it"))?;
+    let mut values = Vec::new();
     read_recipient_data(&output, &mut values)
         .with_context(|| format!("parse public recipients derived from {path:?}"))?;
     nonempty(values).with_context(|| format!("check public recipients derived from {path:?}"))
+}
+
+pub fn public_recipients() -> Result<Vec<String>> {
+    if let Some(values) = configured_public_recipients()? {
+        return Ok(values);
+    }
+    let path = identity_paths()?.remove(0);
+    identity_public_recipients(&path, &identity_data(&path)?)
+}
+
+pub fn self_encryption() -> Result<Encryption> {
+    if let Some(values) = configured_public_recipients()? {
+        return Encryption::from_recipients(&values);
+    }
+    let path = identity_paths()?.remove(0);
+    let data = identity_data(&path)?;
+    if crate::crypto::starts_encrypted(&data) {
+        let recipients = unlock_age_file(&path, &data)?
+            .to_recipients()
+            .with_context(|| format!("derive encryption recipients from {path:?}"))?;
+        return Ok(Encryption {
+            recipients,
+            buffered: true,
+        });
+    }
+    Encryption::from_recipients(&identity_public_recipients(&path, &data)?)
 }
 
 fn read_recipient_data(data: &[u8], values: &mut Vec<String>) -> Result<()> {
@@ -360,19 +605,8 @@ fn parse_plugin_recipient(value: &str) -> Option<age::plugin::Recipient> {
 
 #[allow(deprecated)] // Existing classic and SSH recipients remain supported.
 pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
-    let mut fields = value.split_ascii_whitespace();
-    if fields.next() == Some("ssh-ed25519") {
-        let invalid =
-            "invalid ssh-ed25519 public recipient. Supply the complete OpenSSH public key line";
-        // An SSH Ed25519 public key encodes a 51-byte blob in 68 Base64 characters.
-        let key = fields
-            .next()
-            .filter(|key| key.len() == 68)
-            .context(invalid)?;
-        let recipient = format!("ssh-ed25519 {key}")
-            .parse::<age::ssh::Recipient>()
-            .map_err(|_| anyhow!("{invalid}"))?;
-        return Ok(Box::new(recipient));
+    if ssh_recipient(value) {
+        return Ok(Box::new(ssh_public_line(value)?));
     }
     if let Ok(recipient) = value.parse::<age::pq::Recipient>() {
         return Ok(Box::new(recipient));
@@ -400,32 +634,44 @@ pub fn parse_recipient(value: &str) -> Result<Box<dyn Recipient + Send>> {
     )
 }
 
-pub fn ssh_recipient(value: &str) -> bool {
+fn ssh_recipient(value: &str) -> bool {
     matches!(
         value.split_ascii_whitespace().next(),
         Some("ssh-ed25519" | "ssh-rsa")
     )
 }
 
+#[allow(deprecated)] // Existing SSH public keys remain supported.
+fn ssh_public_line(value: &str) -> Result<age::ssh::Recipient> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+    let mut fields = value.split_ascii_whitespace();
+    let kind = fields
+        .next()
+        .filter(|kind| matches!(*kind, "ssh-rsa" | "ssh-ed25519"))
+        .context("expected an ssh-rsa or ssh-ed25519 public key")?;
+    let encoded = fields
+        .next()
+        .context("missing SSH public key data. Use the complete public key line")?;
+    let decoded = STANDARD
+        .decode(encoded)
+        .context("invalid SSH public key Base64")?;
+    if kind == "ssh-ed25519" {
+        anyhow::ensure!(decoded.len() == 51, "invalid ssh-ed25519 public key length");
+    }
+    format!("{kind} {}", STANDARD_NO_PAD.encode(decoded))
+        .parse::<age::ssh::Recipient>()
+        .map_err(|error| {
+            anyhow!(
+                "invalid {kind} public key ({error:?}). Supply the complete OpenSSH public key line"
+            )
+        })
+}
+
 pub fn validate_recipient(value: &str) -> Result<()> {
-    if ssh_recipient(value) {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let mut fields = value.split_ascii_whitespace();
-        let format = fields.next().unwrap();
-        let encoded = fields
-            .next()
-            .context("missing SSH public key data. Use the complete public key line")?;
-        let contents = STANDARD.decode(encoded).map_err(|_| {
-            anyhow!("SSH public key data is not valid Base64. Copy the complete public key line")
-        })?;
-        let prefix = (format.len() as u32).to_be_bytes();
-        anyhow::ensure!(
-            contents.starts_with(&prefix)
-                && contents.get(4..4 + format.len()) == Some(format.as_bytes())
-                && contents.len() > 4 + format.len(),
-            "SSH public key data does not match its key type. Copy the complete public key line"
-        );
-    } else if parse_plugin_recipient(value).is_none() {
+    if parse_plugin_recipient(value).is_none() {
         // Policy validation only parses plugin recipients.
         parse_recipient(value)?;
     }
@@ -446,7 +692,7 @@ fn recipient_list_file(value: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     configured_file(file, "recipient file referenced by SEC_RECIPIENTS")
 }
 
-pub fn recipients() -> Result<Vec<String>> {
+pub fn encryption() -> Result<Encryption> {
     let mut values = Vec::new();
     let mut explicit = false;
     if let Some(path) = setting("SEC_RECIPIENTS_FILE") {
@@ -485,27 +731,10 @@ pub fn recipients() -> Result<Vec<String>> {
         }
     }
     if explicit {
-        nonempty(values).context("check SEC_RECIPIENTS and SEC_RECIPIENTS_FILE")
+        Encryption::from_recipients(
+            &nonempty(values).context("check SEC_RECIPIENTS and SEC_RECIPIENTS_FILE")?,
+        )
     } else {
-        public_recipients().context("select a default encryption recipient. For explicit recipients, set SEC_RECIPIENTS_FILE or SEC_RECIPIENTS")
-    }
-}
-
-pub fn legacy_self() -> Result<Option<PathBuf>> {
-    if setting("SEC_RECIPIENT").is_some()
-        || setting("SEC_RECIPIENTS").is_some()
-        || setting("SEC_RECIPIENTS_FILE").is_some()
-        || config_dir().is_some_and(|dir| dir.join("recipient").exists())
-    {
-        return Ok(None);
-    }
-    let path = identity_paths()?.remove(0);
-    let data = identity_data(&path)?;
-    if data.starts_with(b"age-encryption.org/v1\n")
-        || data.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
-    {
-        Ok(Some(path))
-    } else {
-        Ok(None)
+        self_encryption().context("select a default encryption recipient. For explicit recipients, set SEC_RECIPIENTS_FILE or SEC_RECIPIENTS")
     }
 }

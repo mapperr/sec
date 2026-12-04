@@ -832,8 +832,8 @@ fn filter(mode: &str, root: &Path, recipients: &Path, name: &str, data: &[u8]) -
     if debug {
         eprintln!("sec git: encrypting {name:?}");
     }
-    let keys = store::recipient_lines(&policy)?;
-    let result = crypto::encrypt_keys(&plaintext, &keys, None, c::on("SEC_GIT_ARMOR"))?;
+    let recipients = crate::config::Encryption::from_recipients(&store::recipient_lines(&policy)?)?;
+    let result = crypto::encrypt_keys(&plaintext, &recipients, c::on("SEC_GIT_ARMOR"))?;
     if !name.is_empty() {
         c::write_record(
             "git-cipher",

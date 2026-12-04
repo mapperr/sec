@@ -71,13 +71,17 @@ class SecTests(unittest.TestCase):
         return result.stdout
 
     def approve(self, *args, env=None):
+        return self.terminal_command(*args, prompts=[(b"[y/N]", b"y\n")], env=env)
+
+    def terminal_command(self, *args, prompts, env=None, ok=True):
         child, terminal = pty.fork()
         if child == 0:
             os.chdir(self.repo)
             os.execvpe(args[0], args, dict(self.env, **(env or {})))
         output = bytearray()
         status = None
-        answered = False
+        answered = 0
+        position = 0
         deadline = time.monotonic() + 15
         try:
             while time.monotonic() < deadline:
@@ -88,9 +92,13 @@ class SecTests(unittest.TestCase):
                     except OSError:
                         break
                     output.extend(chunk)
-                    if not answered and b"[y/N]" in output:
-                        os.write(terminal, b"y\n")
-                        answered = True
+                    if answered < len(prompts):
+                        prompt, reply = prompts[answered]
+                        found = output.find(prompt, position)
+                        if found >= 0:
+                            os.write(terminal, reply)
+                            answered += 1
+                            position = found + len(prompt)
             deadline = time.monotonic() + 1
             while time.monotonic() < deadline:
                 pid, observed = os.waitpid(child, os.WNOHANG)
@@ -99,8 +107,10 @@ class SecTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             if status is None:
-                self.fail("interactive approval did not terminate: " + output.decode(errors="replace"))
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output.decode(errors="replace"))
+                self.fail("interactive command did not terminate: " + output.decode(errors="replace"))
+            self.assertEqual(answered, len(prompts), output.decode(errors="replace"))
+            exit_code = os.waitstatus_to_exitcode(status)
+            self.assertEqual(exit_code == 0, ok, output.decode(errors="replace"))
             return bytes(output)
         finally:
             os.close(terminal)
@@ -164,23 +174,18 @@ class SecTests(unittest.TestCase):
         plaintext = b"ssh compatibility fixture\0\n"
         go_ciphertext = self.command("age", "-r", " ".join(public), data=plaintext)
 
-        # Include a legacy identity to exercise the fallback with a mixed identity list.
+        # A mixed identity list must work when no age or ssh-keygen executable is available.
         rsa = self.root / "rsa"
         self.command("ssh-keygen", "-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", str(rsa))
         rsa_ciphertext = self.command("age", "-R", str(rsa.with_suffix(".pub")), data=plaintext)
         config = self.root / "sec-config"
         config.mkdir()
         (config / "identities").write_text(f"{rsa}\n")
-        fake_bin = self.root / "fake-bin"
-        fake_bin.mkdir()
-        fake_age = fake_bin / "age"
-        fake_age.write_text("#!/bin/sh\nprintf '%s\\n' '(devel)'\n")
-        fake_age.chmod(0o700)
         store = self.root / "sec"
         settings = {
             "SEC_IDENTITY": str(key), "SEC_CONFIG_DIR": str(config), "SEC_ARMOR": "1",
             "SEC_STORE_DIR": str(store), "XDG_DATA_HOME": str(self.root),
-            "PATH": f"{fake_bin}:{self.env['PATH']}",
+            "PATH": str(self.bin_dir),
         }
         self.assertEqual(self.command("sec", "recipient", env=settings).decode().split()[:2], public)
         armored = self.command("sec", "e", env=settings, data=plaintext)
@@ -192,14 +197,67 @@ class SecTests(unittest.TestCase):
         self.command("sec", "store", "check", "--strict", "--decrypt", env=settings)
         self.assertEqual(self.command("sec", "store", "get", "go", env=settings), plaintext)
 
-        fallback = dict(settings, PATH=self.env["PATH"])
-        self.assertEqual(self.command("sec", "d", env=fallback, data=rsa_ciphertext), plaintext)
-        refused = subprocess.run(["sec", "d"], env=dict(self.env, **settings), cwd=self.repo,
-                                 input=rsa_ciphertext, capture_output=True, timeout=25)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertEqual(refused.stdout, b"")
-        self.assertIn(b"reports (devel)", refused.stderr)
-        self.assertIn(b"1.2.1 or newer", refused.stderr)
+        self.assertEqual(self.command("sec", "d", env=settings, data=rsa_ciphertext), plaintext)
+        rsa_settings = dict(settings, SEC_IDENTITY=str(rsa))
+        rsa_public = self.command("sec", "recipient", env=rsa_settings).split()
+        self.assertEqual(rsa_public, rsa.with_suffix(".pub").read_bytes().split()[:2])
+        armored = self.command("sec", "e", env=rsa_settings, data=plaintext)
+        self.assertEqual(self.command("age", "-d", "-i", str(rsa), data=armored), plaintext)
+
+    def test_passphrase_protected_age_identity_without_external_programs(self):
+        key = self.root / "protected.age"
+        passphrase = b"fixture passphrase\n"
+        # Go age fixture with scrypt work factor 10 to keep the debug build tests fast.
+        key.write_bytes(b"""-----BEGIN AGE ENCRYPTED FILE-----
+YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCBEYmdMN3h1OEhkR0lZejNG
+UHptU2dnIDEwCjczOVhPSTlOV3B4cW5wT05tZ1lJRVpoVnNmWlRKZU5ZYUNLcGRt
+Y1o0RzQKLS0tIG8zMHhZYlVqZ1JiVVZzZlIxWE9RM1cyWWRaanVSQUEzYVJLZDI4
+QUZYb3MK1srjenCYbDmnn8nOLURYJEmqPIaSnge4hb3DLWKZYLXE49pbmEbSUssN
+TmvvsTsJ0KfSZ/W217f9rXs1PzcIUAOclns+mohnKiSOIJyCIKm6kSy1Q/9slZWo
+YeJOX6by4m8GM1tBvCpFe9snLDw3ZUsyPhc4PPRNNdsjLexW8p0gTGQoSNk/eeQA
+SSU585XzjBMjtid0dFBBh1OaH+PLBMJLRhKjEcjIr6ldnAbOtMCR3AlB+eoUtRjB
+9uvDeGpk0o+v9HYbcg6j/DEe3mb0VJzBG5Imaxqi
+-----END AGE ENCRYPTED FILE-----
+""")
+        settings = {"SEC_IDENTITY": str(key), "PATH": str(self.bin_dir)}
+        prompt = [(b"Enter passphrase for identity", passphrase)]
+        public = self.terminal_command("sec", "recipient", prompts=prompt, env=settings)
+        self.assertIn(b"age1yfzrejjcpg2fsatmp58j4eqg40kceu688xneuxatv35zud2w2avsz6psv8", public)
+
+        first, second = self.repo / "first", self.repo / "second"
+        first.write_bytes(b"first protected secret\0\n")
+        second.write_bytes(b"second protected secret\0\n")
+        self.terminal_command("sec", "e", str(first), str(second), prompts=prompt, env=settings)
+        cipher = first.read_bytes()
+        verified = self.root / "verified"
+        self.terminal_command("age", "-d", "-i", str(key), "-o", str(verified), str(first), prompts=prompt)
+        self.assertEqual(verified.read_bytes(), b"first protected secret\0\n")
+        wrong = [(b"Enter passphrase for identity", b"wrong synthetic passphrase\n")]
+        self.terminal_command("sec", "d", str(first), prompts=wrong, env=settings, ok=False)
+        self.assertEqual(first.read_bytes(), cipher)
+
+        self.terminal_command("sec", "d", str(first), str(second), prompts=prompt, env=settings)
+        self.assertEqual(first.read_bytes(), b"first protected secret\0\n")
+        self.assertEqual(second.read_bytes(), b"second protected secret\0\n")
+
+    def test_passphrase_protected_ssh_identities_without_external_programs(self):
+        plaintext = b"protected SSH fixture\0\n"
+        passphrase = "synthetic SSH passphrase"
+        for kind, options in [("ed25519", []), ("rsa", ["-b", "2048", "-m", "PEM"])]:
+            with self.subTest(kind=kind):
+                key = self.root / kind
+                self.command("ssh-keygen", "-q", "-t", kind, *options, "-N", passphrase, "-f", str(key))
+                if kind == "rsa":
+                    key.write_bytes(key.read_bytes().replace(b"\n", b"\r\n"))
+                ciphertext = self.command("age", "-R", str(key.with_suffix(".pub")), data=plaintext)
+                path = self.repo / "protected"
+                path.write_bytes(ciphertext)
+                self.terminal_command(
+                    "sec", "d", str(path),
+                    prompts=[(b"Enter passphrase for identity", passphrase.encode() + b"\n")],
+                    env={"SEC_IDENTITY": str(key), "PATH": str(self.bin_dir)},
+                )
+                self.assertEqual(path.read_bytes(), plaintext)
 
     def test_git_rekey_requires_an_active_filter(self):
         self.command("git", "init", "-q")

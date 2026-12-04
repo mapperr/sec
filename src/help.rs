@@ -172,7 +172,8 @@ input and output. Binary age is the default. Set SEC_ARMOR=1 for ASCII armor.
 Set SEC_RECIPIENTS_FILE to use a recipient list or SEC_RECIPIENTS to use
 explicit recipients. By default sec uses your own public recipient. Native
 post-quantum recipients start with age1pq1. Use only post-quantum or only
-classic recipients for a given ciphertext.
+classic recipients for a given ciphertext. A nonempty SEC_NO_WARNINGS silences
+the warning for classic recipients.
 
 Examples
   sec e ./credentials.env
@@ -187,7 +188,8 @@ replace them in place. With no paths, redirect standard input and send
 plaintext to a trusted consumer or private destination.
 
 Set SEC_IDENTITY to select an explicit private identity. List discovery
-results with sec identity --all.
+results with sec identity --all. A nonempty SEC_NO_WARNINGS silences the
+warning for classic recipients.
 
 Example
   sec d < credentials.age | ./consume-secret",
